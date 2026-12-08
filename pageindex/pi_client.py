@@ -59,7 +59,7 @@ class ModelVersionChangedError(_OpenAIError, RuntimeError):
         *,
         deployment: str,
         expected_model: str,
-        observed_model: str,
+        observed_model: str | None,
         lane: str,
     ) -> None:
         self.deployment = deployment
@@ -70,6 +70,10 @@ class ModelVersionChangedError(_OpenAIError, RuntimeError):
             f"Model version drift on {lane} deployment {deployment!r}: "
             f"expected {expected_model!r}, got {observed_model!r}"
         )
+
+
+class ExpectedModelMismatchError(ModelVersionChangedError):
+    """An Azure response failed the judging run's fixed model expectation."""
 
 
 def _extract_status_code(exc: BaseException) -> int | None:
@@ -804,10 +808,11 @@ def litellm_usage_logger(
 
 # --------------------------------------------------------------------------- Azure judge wrapper (httpx transport)
 class ModelVersionGuard:
-    """Locks each deployment to the first observed response model version and stores any violations."""
+    """Check fixed expectations when supplied, or learn each deployment's first version."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, expected_models: dict[str, str] | None = None) -> None:
         self._lock = threading.Lock()
+        self._expected = dict(expected_models or {})
         self._observed: dict[str, str] = {}
         self._violations: list[dict[str, Any]] = []
 
@@ -822,17 +827,15 @@ class ModelVersionGuard:
             return [dict(v) for v in self._violations]
 
     def check(self, *, deployment: str, returned_model: str | None, lane: str) -> str | None:
-        if not returned_model:
-            return None
-        model_str = str(returned_model).strip()
-        if not model_str:
-            return None
+        fixed_expected = self._expected.get(deployment)
+        model_str = str(returned_model) if returned_model else None
+        if fixed_expected is None:
+            model_str = (model_str or "").strip()
+            if not model_str:
+                return None
         with self._lock:
-            expected = self._observed.get(deployment)
-            if expected is None:
-                self._observed[deployment] = model_str
-                return model_str
-            if model_str != expected:
+            expected = fixed_expected or self._observed.get(deployment)
+            if expected is not None and model_str != expected:
                 self._violations.append(
                     {
                         "ts_utc": now_utc_iso(),
@@ -842,12 +845,15 @@ class ModelVersionGuard:
                         "observed_model": model_str,
                     }
                 )
-                raise ModelVersionChangedError(
+                error_type = ExpectedModelMismatchError if fixed_expected is not None else ModelVersionChangedError
+                raise error_type(
                     deployment=deployment,
                     expected_model=expected,
                     observed_model=model_str,
                     lane=lane,
                 )
+            if model_str is not None:
+                self._observed[deployment] = model_str
             return model_str
 
 
@@ -892,6 +898,7 @@ class GuardedAsyncTransport(httpx.AsyncBaseTransport):
         backoff_schedule: tuple[float, ...] = DEFAULT_BACKOFF_SCHEDULE,
         sleep_fn: Callable[[float], Any] = asyncio.sleep,
         timeout_s: float | None = None,
+        judging_usage: bool = False,
     ) -> None:
         self._usage_log = usage_log
         self._guard = guard
@@ -905,6 +912,7 @@ class GuardedAsyncTransport(httpx.AsyncBaseTransport):
         self._backoff_schedule = tuple(backoff_schedule)
         self._sleep = sleep_fn
         self._timeout_s = timeout_s
+        self._judging_usage = judging_usage
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         call_id = f"az-{uuid.uuid4().hex[:12]}"
@@ -926,6 +934,10 @@ class GuardedAsyncTransport(httpx.AsyncBaseTransport):
             t0 = time.perf_counter()
             try:
                 resp = await self._inner.handle_async_request(request)
+                try:
+                    raw_bytes = await resp.aread()
+                finally:
+                    await resp.aclose()
             except (httpx.TimeoutException, TimeoutError) as exc:
                 latency = time.perf_counter() - t0
                 self._usage_log.log(
@@ -969,14 +981,27 @@ class GuardedAsyncTransport(httpx.AsyncBaseTransport):
                     continue
                 raise
 
-            try:
-                raw_bytes = await resp.aread()
-            finally:
-                await resp.aclose()
+            except (Exception, asyncio.CancelledError) as exc:
+                if self._judging_usage:
+                    self._usage_log.log(
+                        provider="azure_openai",
+                        lane=lane,
+                        model_requested=req_model,
+                        model_returned=None,
+                        attempt=attempt,
+                        status="cancelled" if isinstance(exc, asyncio.CancelledError) else "error",
+                        status_code=None,
+                        error_type=type(exc).__name__,
+                        cost_usd=None,
+                        latency_s=time.perf_counter() - t0,
+                        timeout_s=effective_timeout,
+                        call_id=call_id,
+                    )
+                raise
             latency = time.perf_counter() - t0
             rebuilt = _rebuild_httpx_response(resp, raw_bytes, request)
 
-            if resp.status_code >= 400:
+            if resp.status_code >= 400 and not self._judging_usage:
                 retryable = resp.status_code in (408, 429) or resp.status_code >= 500
                 self._usage_log.log(
                     provider="azure_openai",
@@ -1006,9 +1031,24 @@ class GuardedAsyncTransport(httpx.AsyncBaseTransport):
             except Exception:
                 pass
             model_ret = data.get("model")
-            inp, out, cr, cw = _usage_ints(data.get("usage"))
+            usage = data.get("usage")
+            judging_fields = {}
+            if self._judging_usage:
+                total_tokens = None
+                try:
+                    inp, out, cr, cw = _usage_ints(usage if isinstance(usage, dict) else None)
+                    if isinstance(usage, dict) and isinstance(usage.get("prompt_tokens"), int):
+                        total_tokens = usage.get("total_tokens")
+                        if type(total_tokens) is not int:
+                            total_tokens = inp + out
+                except (TypeError, ValueError, OverflowError):
+                    inp = out = cr = cw = 0
+                judging_fields["total_tokens"] = total_tokens
+            else:
+                inp, out, cr, cw = _usage_ints(usage)
             try:
-                self._guard.check(deployment=req_model, returned_model=model_ret, lane=lane)
+                if resp.status_code < 400 or model_ret is not None:
+                    self._guard.check(deployment=req_model, returned_model=model_ret, lane=lane)
             except ModelVersionChangedError as exc:
                 self._usage_log.log(
                     provider="azure_openai",
@@ -1027,18 +1067,20 @@ class GuardedAsyncTransport(httpx.AsyncBaseTransport):
                     latency_s=latency,
                     timeout_s=effective_timeout,
                     call_id=call_id,
+                    **judging_fields,
                 )
                 raise
 
+            is_error = resp.status_code >= 400
             self._usage_log.log(
                 provider="azure_openai",
                 lane=lane,
                 model_requested=req_model,
                 model_returned=model_ret,
                 attempt=attempt,
-                status="ok",
+                status="error" if is_error else "ok",
                 status_code=resp.status_code,
-                error_type=None,
+                error_type=f"HTTP{resp.status_code}" if is_error else None,
                 input_tokens=inp,
                 output_tokens=out,
                 cache_read_input_tokens=cr,
@@ -1047,7 +1089,13 @@ class GuardedAsyncTransport(httpx.AsyncBaseTransport):
                 latency_s=latency,
                 timeout_s=effective_timeout,
                 call_id=call_id,
+                **judging_fields,
             )
+            if is_error and (resp.status_code in (408, 429) or resp.status_code >= 500):
+                if attempt < self._max_attempts:
+                    delay = self._backoff_schedule[min(attempt - 1, len(self._backoff_schedule) - 1)]
+                    await self._sleep(delay)
+                    continue
             return rebuilt
 
         raise RuntimeError("Unreachable retry exhaustion in GuardedAsyncTransport")
@@ -1069,6 +1117,7 @@ def build_guarded_async_openai(
     max_attempts: int = DEFAULT_MAX_ATTEMPTS,
     backoff_schedule: tuple[float, ...] = DEFAULT_BACKOFF_SCHEDULE,
     sleep_fn: Callable[[float], Any] = asyncio.sleep,
+    judging_usage: bool = False,
 ) -> Any:
     """Create a genuine openai.AsyncOpenAI wired to GuardedAsyncTransport (no ledger; Azure only)."""
     if async_openai_cls is None:
@@ -1084,6 +1133,7 @@ def build_guarded_async_openai(
         backoff_schedule=backoff_schedule,
         sleep_fn=sleep_fn,
         timeout_s=timeout,
+        judging_usage=judging_usage,
     )
     http_client = httpx.AsyncClient(transport=transport, timeout=timeout)
     client = async_openai_cls(
