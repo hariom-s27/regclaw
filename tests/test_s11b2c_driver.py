@@ -7,9 +7,11 @@ from decimal import Decimal
 import hashlib
 import json
 from pathlib import Path
+import platform
 import random
+import sys
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Callable
 
 import anthropic
 import fitz
@@ -39,6 +41,7 @@ from eval.s11.ledger import (
 import pi_agent
 from pi_client import AnthropicRetryClient, ModelVersionChangedError, ModelVersionGuard
 from pi_common import Settings, sha256_file
+from tests._netguard import block_network
 from tests._s11_leakcheck import assert_no_source_words
 
 _SYNTH_PDF_TEXTS = [
@@ -302,6 +305,56 @@ def _write_dev_effort_via_run(fix: dict[str, Any], *, effort_override: str | Non
     )
 
 
+def _run_dev_cli(fix: dict[str, Any], **kwargs: Any) -> int:
+    kwargs.setdefault("pi_runner", lambda qid, q, **kw: _ok_record("PI", qid, pages_given=[1]))
+    kwargs.setdefault(
+        "hy_runner",
+        lambda qid, q, p, pi_distinct_pages, **kw: _hy_result(qid, pi_pages=pi_distinct_pages),
+    )
+    kwargs.setdefault("wd_runner", lambda qid, q, **kw: _ok_record("WD", qid, pages_given=[1, 2]))
+    return s11_driver.main(
+        [
+            "dev",
+            "--pdf", str(fix["pdf_path"]),
+            "--tree", str(fix["tree_path"]),
+            "--tree-sha", fix["tree_sha"],
+            "--runs-root", str(fix["runs_root"]),
+            "--cache-dir", str(fix["cache_dir"]),
+            "--golden", str(fix["golden_path"]),
+            "--golden-manifest", str(fix["golden_manifest_path"]),
+            "--ledger", str(fix["ledger_path"]),
+            "--usage-log", str(fix["usage_path"]),
+            "--lock", str(fix["lock_path"]),
+            "--stop-file", str(fix["stop_file"]),
+            "--real",
+        ],
+        repo_root=fix["root"],
+        expected_pdf_sha256=fix["pdf_sha"],
+        allow_stub_for_test=True,
+        **kwargs,
+    )
+
+
+@pytest.fixture
+def offline_driver_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    block_network(monkeypatch, "S11 driver stop tests forbid network")
+    return _setup_fixture_repo(tmp_path)
+
+
+class _ReleaseFailingLock:
+    def __init__(self, error: OSError, *, before_release: Callable[[], None] | None = None) -> None:
+        self.error = error
+        self.before_release = before_release
+
+    def __enter__(self) -> None:
+        pass
+
+    def __exit__(self, exc_type, exc, traceback) -> None:
+        if self.before_release is not None:
+            self.before_release()
+        raise self.error
+
+
 def _ant_msg(
     *,
     text: str = "",
@@ -517,6 +570,9 @@ def test_dev_runs_9_items_at_medium_and_writes_effort_json(tmp_path: Path):
     eff_doc = json.loads(effort_file.read_text(encoding="utf-8"))
     assert eff_doc["chosen_effort"] == "medium"
     assert eff_doc["dev_items_checked"] == 9
+    saved_manifest = json.loads((effort_file.parent / "part_1" / "run_manifest.json").read_bytes())
+    assert saved_manifest["code_and_packages"]["sys_version"] == sys.version
+    assert saved_manifest["code_and_packages"]["python_version"] == platform.python_version()
 
 
 def test_pi_uses_run_local_manifest_and_unchanged_pi_agent(tmp_path: Path, monkeypatch):
@@ -706,6 +762,7 @@ def test_classify_outcome_all_failure_table_rows():
         _http_status_err(openai.RateLimitError, 429),
         _http_status_err(anthropic.InternalServerError, 500),
         _http_status_err(anthropic.InternalServerError, 502),
+        SimpleNamespace(status_code=503),
         _http_status_err(openai.InternalServerError, 504),
         _http_status_err(anthropic.APIStatusError, 529),
     ]
@@ -986,6 +1043,7 @@ def test_content_failure_never_retried(tmp_path: Path):
         (lambda: _http_status_err(anthropic.APIStatusError, 413), "http_413"),
         (lambda: ModelVersionChangedError(deployment="emb", expected_model="v1", observed_model="v2", lane="embedding"), "ModelVersionChangedError"),
         (lambda: CapExceededError("cap"), "CapExceededError"),
+        (lambda: PaidLockHeld("locked"), "PaidLockHeld"),
     ],
 )
 def test_k1_immediate_stop_no_retry(tmp_path: Path, exc_factory, expected_reason_suffix: str):
@@ -1032,13 +1090,141 @@ def test_k1_immediate_stop_no_retry(tmp_path: Path, exc_factory, expected_reason
         allow_stub_for_test=True,
         pi_runner=_pi,
     )
-    assert rc != 0
+    assert rc == 4
     assert pi_calls == 1
     part1 = fix["runs_root"] / "main_r1" / "part_1"
-    assert (part1 / "STOPPED").is_file()
+    expected_reason = f"immediate_stop:{expected_reason_suffix}"
+    stopped = json.loads((part1 / "STOPPED").read_bytes())
+    assert stopped["stop_reason"] == expected_reason
     man = json.loads((part1 / "run_manifest.json").read_text(encoding="utf-8"))
     assert man["status"] == "stopped"
-    assert man["stop_reason"] == f"immediate_stop:{expected_reason_suffix}"
+    assert man["stop_reason"] == expected_reason
+
+
+def test_setup_error_writes_stopped(offline_driver_repo):
+    fix = offline_driver_repo
+    item_calls = []
+
+    def extract_pages(_pdf_path):
+        raise RuntimeError("page extraction failed")
+
+    def run_pi(qid, question, **_kwargs):
+        item_calls.append(copy.deepcopy((qid, question)))
+        return _ok_record("PI", qid)
+
+    assert _run_dev_cli(fix, page_extractor=extract_pages, pi_runner=run_pi) == 1
+    assert item_calls == []
+    part = fix["runs_root"] / "dev_r1" / "part_1"
+    stopped = json.loads((part / "STOPPED").read_bytes())
+    assert stopped["stop_reason"] == "unhandled:RuntimeError"
+    assert stopped["exception_chain"] == ["RuntimeError"]
+
+
+def test_lock_release_error_after_completed_run_keeps_manifest(offline_driver_repo, monkeypatch):
+    fix = offline_driver_repo
+    part = fix["runs_root"] / "dev_r1" / "part_1"
+    manifest_path = part / "run_manifest.json"
+    manifests_at_release = []
+
+    def snapshot_manifest():
+        manifests_at_release.append(manifest_path.read_bytes())
+
+    lock = _ReleaseFailingLock(OSError("release failed"), before_release=snapshot_manifest)
+    monkeypatch.setattr(s11_driver, "paid_lock", lambda *, lock_path: lock)
+
+    assert _run_dev_cli(fix) == 1
+    manifest = manifest_path.read_bytes()
+    assert manifests_at_release == [manifest]
+    assert json.loads(manifest)["status"] == "completed"
+    assert not (part / "STOPPED").exists()
+
+
+def test_body_and_lock_release_error_write_chain(offline_driver_repo, monkeypatch):
+    fix = offline_driver_repo
+
+    def extract_pages(_pdf_path):
+        raise RuntimeError("page extraction failed")
+
+    lock = _ReleaseFailingLock(OSError("release failed"))
+    monkeypatch.setattr(s11_driver, "paid_lock", lambda *, lock_path: lock)
+
+    assert _run_dev_cli(fix, page_extractor=extract_pages) == 1
+    part = fix["runs_root"] / "dev_r1" / "part_1"
+    stopped = json.loads((part / "STOPPED").read_bytes())
+    assert stopped["stop_reason"] == "unhandled:OSError"
+    assert stopped["exception_chain"] == ["OSError", "RuntimeError"]
+
+
+def test_lock_release_error_preserves_existing_stopped(offline_driver_repo, monkeypatch):
+    fix = offline_driver_repo
+    stopped_path = fix["runs_root"] / "dev_r1" / "part_1" / "STOPPED"
+    markers_at_release = []
+
+    def run_pi(_qid, _question, **_kwargs):
+        raise RuntimeError("item failed")
+
+    def snapshot_marker():
+        markers_at_release.append(stopped_path.read_bytes())
+
+    lock = _ReleaseFailingLock(OSError("release failed"), before_release=snapshot_marker)
+    monkeypatch.setattr(s11_driver, "paid_lock", lambda *, lock_path: lock)
+
+    assert _run_dev_cli(fix, pi_runner=run_pi) == 1
+    stopped = stopped_path.read_bytes()
+    assert markers_at_release == [stopped]
+    assert json.loads(stopped)["stop_reason"] == "immediate_stop:RuntimeError"
+
+
+def test_keyboard_interrupt_writes_stopped_and_propagates(offline_driver_repo):
+    fix = offline_driver_repo
+    interrupt = KeyboardInterrupt()
+
+    def extract_pages(_pdf_path):
+        raise interrupt
+
+    with pytest.raises(KeyboardInterrupt) as exc_info:
+        _run_dev_cli(fix, page_extractor=extract_pages)
+
+    assert exc_info.value is interrupt
+    part = fix["runs_root"] / "dev_r1" / "part_1"
+    stopped = json.loads((part / "STOPPED").read_bytes())
+    assert stopped["stop_reason"] == "unhandled:KeyboardInterrupt"
+    assert stopped["exception_chain"] == ["KeyboardInterrupt"]
+
+
+def test_stopped_write_failure_preserves_setup_error(offline_driver_repo, monkeypatch):
+    fix = offline_driver_repo
+    setup_error = RuntimeError("page extraction failed")
+
+    def extract_pages(_pdf_path):
+        raise setup_error
+
+    def fail_stop_write(_path, **_kwargs):
+        raise PermissionError("STOPPED cannot be written")
+
+    monkeypatch.setattr(s11_driver, "_write_stopped", fail_stop_write)
+
+    with pytest.raises(RuntimeError) as exc_info:
+        s11_driver.run_dev(
+            pdf_path=fix["pdf_path"],
+            tree_path=fix["tree_path"],
+            tree_sha=fix["tree_sha"],
+            runs_root=fix["runs_root"],
+            cache_dir=fix["cache_dir"],
+            golden_path=fix["golden_path"],
+            golden_manifest_path=fix["golden_manifest_path"],
+            ledger_path=fix["ledger_path"],
+            usage_log_path=fix["usage_path"],
+            lock_path=fix["lock_path"],
+            stop_file=fix["stop_file"],
+            repo_root=fix["root"],
+            expected_pdf_sha256=fix["pdf_sha"],
+            allow_stub_for_test=True,
+            page_extractor=extract_pages,
+        )
+
+    assert exc_info.value is setup_error
+    assert "STOPPED write failed: PermissionError" in setup_error.__notes__
 
 
 def test_k6_pi_client_context_window_exceeded(tmp_path: Path):
@@ -1750,48 +1936,18 @@ def test_paid_lock_held_and_released_on_stop_and_manifest_zero_leak(tmp_path: Pa
                 expected_pdf_sha256=fix["pdf_sha"],
                 allow_stub_for_test=True,
             )
-    assert not (fix["runs_root"] / "dev_r1" / "part_1").exists()
+        assert _run_dev_cli(fix) == 3
+    part1 = fix["runs_root"] / "dev_r1" / "part_1"
+    assert not part1.exists()
+    assert not (part1 / "STOPPED").exists()
+    capsys.readouterr()
 
     # Run dev via CLI and verify zero leak in stdout + all manifests + Decimal ledger totals
-    rc = s11_driver.main(
-        [
-            "dev",
-            "--pdf",
-            str(fix["pdf_path"]),
-            "--tree",
-            str(fix["tree_path"]),
-            "--tree-sha",
-            fix["tree_sha"],
-            "--runs-root",
-            str(fix["runs_root"]),
-            "--cache-dir",
-            str(fix["cache_dir"]),
-            "--golden",
-            str(fix["golden_path"]),
-            "--golden-manifest",
-            str(fix["golden_manifest_path"]),
-            "--ledger",
-            str(fix["ledger_path"]),
-            "--usage-log",
-            str(fix["usage_path"]),
-            "--lock",
-            str(fix["lock_path"]),
-            "--stop-file",
-            str(fix["stop_file"]),
-            "--real",
-        ],
-        repo_root=fix["root"],
-        expected_pdf_sha256=fix["pdf_sha"],
-        allow_stub_for_test=True,
-        pi_runner=lambda qid, q, **kw: _ok_record("PI", qid, pages_given=[1]),
-        hy_runner=lambda qid, q, p, pi_distinct_pages, **kw: _hy_result(qid, pi_pages=pi_distinct_pages),
-        wd_runner=lambda qid, q, **kw: _ok_record("WD", qid, pages_given=[1, 2]),
-    )
+    rc = _run_dev_cli(fix)
     assert rc == 0
     captured = capsys.readouterr()
     assert_no_source_words(captured.out + "\n" + captured.err, _SYNTH_SOURCES)
 
-    part1 = fix["runs_root"] / "dev_r1" / "part_1"
     man_text = (part1 / "run_manifest.json").read_text(encoding="utf-8")
     events_text = (part1 / "events.jsonl").read_text(encoding="utf-8")
     effort_text = (fix["runs_root"] / "dev_r1" / "effort.json").read_text(encoding="utf-8")
