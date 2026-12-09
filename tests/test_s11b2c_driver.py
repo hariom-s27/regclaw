@@ -45,14 +45,14 @@ from tests._netguard import block_network
 from tests._s11_leakcheck import assert_no_source_words
 
 _SYNTH_PDF_TEXTS = [
-    "Zephyr Quokka Zorbik Vexel.",
-    "Marmot Wombat Plonko Snorf.",
+    "Draxomelt Quillavex Zorbik Vexel.",
+    "Brostanik Velmorquin Plonko Snorf.",
 ]
-_SYNTH_TREE_DESC = "Pangolin Axolotl"
-_SYNTH_TREE_SUMMARY = "Ocelot Narwhal"
-_SYNTH_GOLDEN_Q_WORD = "Kinkajou Platypus"
-_SYNTH_GOLDEN_REF_WORD = "Capybara Meerkat"
-_SYNTH_GOLDEN_NOTE_WORD = "Binturong Quetzal"
+_SYNTH_TREE_DESC = "Zandripol Thornequix"
+_SYNTH_TREE_SUMMARY = "Mabrivolt Gruntelvax"
+_SYNTH_GOLDEN_Q_WORD = "Pexilorn Sorvantik"
+_SYNTH_GOLDEN_REF_WORD = "Yelbraxim Fendrakul"
+_SYNTH_GOLDEN_NOTE_WORD = "Wobrinext Cazmolupt"
 _SYNTH_SOURCES = [
     *_SYNTH_PDF_TEXTS,
     _SYNTH_TREE_DESC,
@@ -80,7 +80,7 @@ def _make_fake_tree(path: Path, *, max_page: int = 2) -> tuple[Path, str]:
         "doc_description": _SYNTH_TREE_DESC,
         "structure": [
             {
-                "title": "Zephyr Quokka",
+                "title": "Draxomelt Quillavex",
                 "node_id": "0001",
                 "start_index": 1,
                 "end_index": max_page,
@@ -586,7 +586,7 @@ def test_pi_uses_run_local_manifest_and_unchanged_pi_agent(tmp_path: Path, monke
                 [
                     _ant_msg(
                         tool_uses=[
-                            ("v1", "report_verdicts", {"verdicts": [{"claim_id": 1, "verdict": "supported", "evidence": "Zephyr", "reason": "ok"}]})
+                            ("v1", "report_verdicts", {"verdicts": [{"claim_id": 1, "verdict": "supported", "evidence": "Draxomelt", "reason": "ok"}]})
                         ],
                         stop_reason="tool_use",
                         model="claude-haiku-5-5-test",
@@ -596,7 +596,7 @@ def test_pi_uses_run_local_manifest_and_unchanged_pi_agent(tmp_path: Path, monke
         return _FakeAnthropicSDK(
             [
                 _ant_msg(tool_uses=[("t1", "fetch_pages", {"pages": "1"})], stop_reason="tool_use"),
-                _ant_msg(text="Zephyr statement [p. 1].", stop_reason="end_turn"),
+                _ant_msg(text="Draxomelt statement [p. 1].", stop_reason="end_turn"),
             ]
         )
 
@@ -620,7 +620,7 @@ def test_pi_uses_run_local_manifest_and_unchanged_pi_agent(tmp_path: Path, monke
                 _ant_msg(text="HY statement [p. 1].", stop_reason="end_turn"),
                 _ant_msg(
                     tool_uses=[
-                        ("v1", "report_verdicts", {"verdicts": [{"claim_id": 1, "verdict": "supported", "evidence": "Zephyr", "reason": "ok"}]})
+                        ("v1", "report_verdicts", {"verdicts": [{"claim_id": 1, "verdict": "supported", "evidence": "Draxomelt", "reason": "ok"}]})
                     ],
                     stop_reason="tool_use",
                     model="claude-haiku-5-5-test",
@@ -647,7 +647,7 @@ def test_pi_uses_run_local_manifest_and_unchanged_pi_agent(tmp_path: Path, monke
                 _ant_msg(text="WD statement [p. 1].", stop_reason="end_turn"),
                 _ant_msg(
                     tool_uses=[
-                        ("v1", "report_verdicts", {"verdicts": [{"claim_id": 1, "verdict": "supported", "evidence": "Zephyr", "reason": "ok"}]})
+                        ("v1", "report_verdicts", {"verdicts": [{"claim_id": 1, "verdict": "supported", "evidence": "Draxomelt", "reason": "ok"}]})
                     ],
                     stop_reason="tool_use",
                     model="claude-haiku-5-5-test",
