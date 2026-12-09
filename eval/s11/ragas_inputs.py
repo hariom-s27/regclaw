@@ -64,11 +64,15 @@ class JudgeConfig:
     judge_id: str
     deployment: str
     expected_model: str
+    temperature_note: str | None = None
 
 
 JUDGE_CONFIGS = {
     "primary": JudgeConfig("primary", "gpt-4.1-mini", "gpt-4.1-mini-2025-04-14"),
-    "sensitivity": JudgeConfig("sensitivity", "gpt-5-mini", "gpt-5-mini-2025-08-07"),
+    "sensitivity": JudgeConfig(
+        "sensitivity", "gpt-5-mini", "gpt-5-mini-2025-08-07",
+        temperature_note="temperature forced to 1.0 by Ragas",
+    ),
 }
 
 
@@ -1009,6 +1013,8 @@ async def _judge_attempt(
     else:
         defaults = InstructorModelArgs()
         judge_parameters.update(temperature=defaults.temperature, top_p=defaults.top_p)
+    if judge_config.temperature_note is not None:
+        judge_parameters["temperature_note"] = judge_config.temperature_note
     manifest = {
         "status": status,
         "repeat_invalid": infra_failed and attempt == 2,

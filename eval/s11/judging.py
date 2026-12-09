@@ -174,15 +174,22 @@ def prepare_judging_inputs(
     return inputs_path, manifest_path
 
 
+def resolve_judge_config(judge_id: str, repeat: int) -> ragas_inputs.JudgeConfig:
+    if judge_id == "sensitivity" and repeat != 1:
+        raise JudgingRefused("Sensitivity requires repeat 1")
+    return ragas_inputs.JUDGE_CONFIGS[judge_id]
+
+
 def _attempt_targets(
     run_root: Path,
     judge_ids: tuple[str, ...],
     *,
     repeat: int,
     attempt: int,
-) -> list[tuple[str, Path, str | None]]:
+) -> list[tuple[ragas_inputs.JudgeConfig, Path, str | None]]:
     targets = []
     for judge_id in judge_ids:
+        judge_config = resolve_judge_config(judge_id, repeat)
         repeat_root = run_root / judge_id / f"repeat_{repeat}"
         attempt_dir = repeat_root / f"attempt_{attempt}"
         if _path_exists(attempt_dir):
@@ -202,7 +209,7 @@ def _attempt_targets(
             prior_inputs_sha = prior_doc.get("inputs_sha256")
             if not isinstance(prior_inputs_sha, str):
                 raise JudgingRefused("Attempt 1 is missing its input SHA")
-        targets.append((judge_id, attempt_dir, prior_inputs_sha))
+        targets.append((judge_config, attempt_dir, prior_inputs_sha))
     if not targets:
         raise JudgingRefused("Attempt 2 requires an infra_failed attempt 1")
     return targets
@@ -228,7 +235,7 @@ def _print_summary(manifest: dict[str, Any]) -> None:
 async def _run_attempts(
     inputs_path: Path,
     inputs_manifest: Path,
-    targets: list[tuple[str, Path, str | None]],
+    targets: list[tuple[ragas_inputs.JudgeConfig, Path, str | None]],
     *,
     repeat: int,
     attempt: int,
@@ -237,10 +244,10 @@ async def _run_attempts(
     client_factory: Callable[..., Any] | None,
 ) -> int:
     status = 0
-    for judge_id, out_dir, prior_inputs_sha in targets:
+    for judge_config, out_dir, prior_inputs_sha in targets:
         overrides = {"client_factory": client_factory} if client_factory is not None else {}
         manifest = await ragas_inputs.judge_one_repeat(
-            inputs_path, inputs_manifest, ragas_inputs.JUDGE_CONFIGS[judge_id],
+            inputs_path, inputs_manifest, judge_config,
             repeat=repeat, attempt=attempt, out_dir=out_dir, concurrency=concurrency,
             smoke_root=smoke_root, prior_inputs_sha=prior_inputs_sha, **overrides,
         )
@@ -257,7 +264,7 @@ def main(argv: list[str] | None = None, *, client_factory: Callable[..., Any] | 
     subcommands = parser.add_subparsers(dest="command", required=True)
     judge = subcommands.add_parser("judge", help="Judge completed S11 runs using cached inputs")
     judge.add_argument("--run", required=True)
-    judge.add_argument("--judge", default="primary", choices=("primary",))
+    judge.add_argument("--judge", default="primary", choices=tuple(ragas_inputs.JUDGE_CONFIGS))
     judge.add_argument("--repeat", type=int, default=1, choices=(1, 2, 3))
     judge.add_argument("--attempt", type=int, default=1, choices=(1, 2))
     judge.add_argument("--concurrency", type=int, default=1, choices=range(1, 5))
@@ -285,7 +292,7 @@ def main(argv: list[str] | None = None, *, client_factory: Callable[..., Any] | 
         targets = _attempt_targets(run_root, judge_ids, repeat=args.repeat, attempt=args.attempt)
         inputs, provenance = prepare_judging_inputs(
             run, run_root / "inputs", golden_path=args.golden, golden_manifest_path=args.golden_manifest,
-            smoke_root=smoke_root, allow_build=args.attempt == 1,
+            smoke_root=smoke_root, allow_build=args.attempt == 1 and "primary" in judge_ids,
         )
         # Libraries may log request details and model outputs while reporting failures.
         logging.disable(logging.CRITICAL)
