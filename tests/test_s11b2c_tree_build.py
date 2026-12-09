@@ -323,7 +323,7 @@ def test_tree_build_chdir_jsonlogger_manifest_and_zero_leak(tmp_path, monkeypatc
         # Simulate PageIndex JsonLogger writing to ./logs/<pdf>_<ts>.json relative to CWD
         Path("logs").mkdir(parents=True, exist_ok=True)
         Path("logs/doc.pdf_20261127_180000.json").write_text(
-            json.dumps([{"toc_header": "Zephyr Quokka"}], indent=2),
+            json.dumps([{"toc_header": "Draxomelt Quillavex"}], indent=2),
             encoding="utf-8",
         )
 
@@ -340,11 +340,11 @@ def test_tree_build_chdir_jsonlogger_manifest_and_zero_leak(tmp_path, monkeypatc
 
         structure = [
             {
-                "title": "Marmot Wombat",
+                "title": "Brostanik Velmorquin",
                 "start_index": 1,
                 "end_index": 2,
                 "nodes": [
-                    {"title": "Ocelot Narwhal", "start_index": 1, "end_index": 2},
+                    {"title": "Mabrivolt Gruntelvax", "start_index": 1, "end_index": 2},
                 ],
             }
         ]
@@ -352,7 +352,7 @@ def test_tree_build_chdir_jsonlogger_manifest_and_zero_leak(tmp_path, monkeypatc
         structure[0]["node_id"] = "0000"
         return {
             "doc_name": "doc.pdf",
-            "doc_description": "Pangolin Axolotl",
+            "doc_description": "Zandripol Thornequix",
             "structure": structure,
             "open_reservations": [],
             "wrapper_calls": 1,
@@ -423,7 +423,7 @@ def test_tree_build_chdir_jsonlogger_manifest_and_zero_leak(tmp_path, monkeypatc
 
     assert manifest["counts"]["node_count"] == 1
     assert manifest["counts"]["pre_merge_call_count"] == 1
-    assert_no_source_words(stdout, ["Zephyr Quokka", "Marmot Wombat", "Ocelot Narwhal", "Pangolin Axolotl"])
+    assert_no_source_words(stdout, ["Draxomelt Quillavex", "Brostanik Velmorquin", "Mabrivolt Gruntelvax", "Zandripol Thornequix"])
 
 
 def test_tree_build_k4_cli_overrides_recorded_and_printed(tmp_path, monkeypatch, capsys):

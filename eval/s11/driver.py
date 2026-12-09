@@ -608,6 +608,45 @@ def _persist_system_output(
     return raw_result
 
 
+def _exception_chain(exc: BaseException) -> list[str]:
+    names: list[str] = []
+    seen: set[int] = set()
+    pending = [exc]
+    while pending and len(names) < 10:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        names.append(type(current).__name__)
+        if current.__context__ is not None:
+            pending.append(current.__context__)
+        if current.__cause__ is not None:
+            pending.append(current.__cause__)
+    return names
+
+
+def _write_stopped(
+    path: Path,
+    *,
+    run_name: str,
+    stopped_utc: str,
+    stop_reason: str | None,
+    consec_infra: int,
+    exception_chain: list[str] | None = None,
+) -> None:
+    payload: dict[str, Any] = {
+        "schema": "s11-stopped-v1",
+        "run_name": run_name,
+        "part_name": path.parent.name,
+        "stopped_utc": stopped_utc,
+        "stop_reason": stop_reason,
+        "consec_infra": consec_infra,
+    }
+    if exception_chain is not None:
+        payload["exception_chain"] = exception_chain
+    write_once_json(path, payload)
+
+
 def _execute_run(
     *,
     mode: str,
@@ -711,381 +750,405 @@ def _execute_run(
     systems = systems_for_run(is_dev=is_dev, run_num=run_num)
     full_schedule: list[tuple[str, str]] = [(sys_name, qid) for sys_name in systems for qid in order]
 
-    with paid_lock(lock_path=lock_abs):
-        part_num, prior_completed, prior_manifests = _load_prior_run_state(run_dir)
-        remaining = [pair for pair in full_schedule if pair not in prior_completed]
-        if not remaining:
-            raise WriteOnceError(
-                f"Refusing run: all {len(full_schedule)} items in {run_name} already completed across {part_num - 1} part(s)"
+    created_part_dir: Path | None = None
+    consec_infra = 0
+    try:
+        with paid_lock(lock_path=lock_abs):
+            part_num, prior_completed, prior_manifests = _load_prior_run_state(run_dir)
+            remaining = [pair for pair in full_schedule if pair not in prior_completed]
+            if not remaining:
+                raise WriteOnceError(
+                    f"Refusing run: all {len(full_schedule)} items in {run_name} already completed across {part_num - 1} part(s)"
+                )
+
+            run_dir.mkdir(parents=True, exist_ok=True)
+            part_dir = run_dir / f"part_{part_num}"
+            try:
+                part_dir.mkdir(parents=True, exist_ok=False)
+            except FileExistsError as exc:
+                raise WriteOnceError(f"Refusing to overwrite existing part directory: {part_dir}") from exc
+            created_part_dir = part_dir
+
+            events_path = part_dir / "events.jsonl"
+            manifest_path = part_dir / "run_manifest.json"
+            stopped_path = part_dir / "STOPPED"
+
+            extractor = page_extractor if page_extractor is not None else extract_all_pages
+            all_pages, _ = extractor(pdf_abs)
+            pi_settings = _write_pi_run_local_manifest(
+                part_dir / "_pi_store",
+                pdf_abs=pdf_abs,
+                pdf_sha=pdf_sha,
+                tree_abs=tree_abs,
+                tree_doc_description=str(tree_payload.get("doc_description") or ""),
+                effort=effort,
+                total_pages=len(all_pages) if all_pages else page_count(pdf_abs),
             )
+            shared_settings = Settings(store_dir=pi_settings.store_dir, answer_effort=effort)
 
-        run_dir.mkdir(parents=True, exist_ok=True)
-        part_dir = run_dir / f"part_{part_num}"
-        try:
-            part_dir.mkdir(parents=True, exist_ok=False)
-        except FileExistsError as exc:
-            raise WriteOnceError(f"Refusing to overwrite existing part directory: {part_dir}") from exc
+            ledger = CostLedger(ledger_abs)
+            usage_log = UsageLogger(usage_abs)
+            spent_before = ledger.spent_usd
+            guard = _seed_guard_from_prior(prior_manifests)
 
-        events_path = part_dir / "events.jsonl"
-        manifest_path = part_dir / "run_manifest.json"
-        stopped_path = part_dir / "STOPPED"
+            all_records: dict[tuple[str, str], dict[str, Any]] = dict(prior_completed)
+            ok_in_part = 0
+            refusal_in_part = 0
+            content_failed_in_part = 0
+            infra_twice_in_part = 0
+            completed_in_part = 0
+            infra_retried_items: list[dict[str, Any]] = []
+            hy_budget_flags: list[dict[str, Any]] = []
+            gen_models: set[str] = set()
+            ver_models: set[str] = set()
 
-        extractor = page_extractor if page_extractor is not None else extract_all_pages
-        all_pages, _ = extractor(pdf_abs)
-        pi_settings = _write_pi_run_local_manifest(
-            part_dir / "_pi_store",
-            pdf_abs=pdf_abs,
-            pdf_sha=pdf_sha,
-            tree_abs=tree_abs,
-            tree_doc_description=str(tree_payload.get("doc_description") or ""),
-            effort=effort,
-            total_pages=len(all_pages) if all_pages else page_count(pdf_abs),
-        )
-        shared_settings = Settings(store_dir=pi_settings.store_dir, answer_effort=effort)
+            start_utc = now_utc_iso()
+            final_status = "completed"
+            stop_reason: str | None = None
+            stop_detail = ""
+            manifest_out: dict[str, Any] = {}
 
-        ledger = CostLedger(ledger_abs)
-        usage_log = UsageLogger(usage_abs)
-        spent_before = ledger.spent_usd
-        guard = _seed_guard_from_prior(prior_manifests)
+            pi_fn = pi_runner if pi_runner is not None else run_pi_answer
+            hy_fn = hy_runner if hy_runner is not None else run_hy
+            hy5_fn = hy5_runner if hy5_runner is not None else run_hy5_retrieval
+            wd_fn = wd_runner if wd_runner is not None else run_wd
 
-        all_records: dict[tuple[str, str], dict[str, Any]] = dict(prior_completed)
-        consec_infra = 0
-        ok_in_part = 0
-        refusal_in_part = 0
-        content_failed_in_part = 0
-        infra_twice_in_part = 0
-        completed_in_part = 0
-        infra_retried_items: list[dict[str, Any]] = []
-        hy_budget_flags: list[dict[str, Any]] = []
-        gen_models: set[str] = set()
-        ver_models: set[str] = set()
-
-        start_utc = now_utc_iso()
-        final_status = "completed"
-        stop_reason: str | None = None
-        stop_detail = ""
-        manifest_out: dict[str, Any] = {}
-
-        pi_fn = pi_runner if pi_runner is not None else run_pi_answer
-        hy_fn = hy_runner if hy_runner is not None else run_hy
-        hy5_fn = hy5_runner if hy5_runner is not None else run_hy5_retrieval
-        wd_fn = wd_runner if wd_runner is not None else run_wd
-
-        def _invoke_item(sys_name: str, qid: str) -> dict[str, Any]:
-            question = str(item_by_id[qid]["question"])
-            if sys_name == "PI":
-                return pi_fn(
-                    qid,
-                    question,
-                    family="gtp",
-                    version="2019",
-                    s=pi_settings,
-                    ledger=ledger,
-                    usage_log=usage_log,
-                    out_dir=None,
-                )
-            if sys_name == "HY":
-                pi_pages = resolve_hy_pi_pages(all_records, qid)
-                return hy_fn(
-                    qid,
-                    question,
-                    all_pages,
-                    pi_distinct_pages=pi_pages,
-                    cache_dir=cache_dir_abs,
-                    s=shared_settings,
-                    ledger=ledger,
-                    usage_log=usage_log,
-                    guard=guard,
-                    out_dir=None,
-                    retrieval_out_dir=None,
-                )
-            if sys_name == "HY5":
-                return hy5_fn(
-                    qid,
-                    question,
-                    all_pages,
-                    cache_dir=cache_dir_abs,
-                    s=shared_settings,
-                    usage_log=usage_log,
-                    guard=guard,
-                    out_dir=None,
-                )
-            if sys_name == "WD":
-                return wd_fn(
-                    qid,
-                    question,
-                    all_pages=all_pages,
-                    s=shared_settings,
-                    ledger=ledger,
-                    usage_log=usage_log,
-                    out_dir=None,
-                    meta_out_dir=None,
-                )
-            raise DriverValidationError(f"Unknown system {sys_name!r}")
-
-        try:
-            for sys_name, qid in remaining:
-                if stop_file_abs.exists():
-                    final_status = "stopped"
-                    stop_reason = "stop_file"
-                    stop_detail = f"Stop file present: {stop_file_abs}"
-                    _append_event(
-                        events_path,
-                        {"ts_utc": now_utc_iso(), "event": "stop_file_detected", "system": sys_name, "question_id": qid},
+            def _invoke_item(sys_name: str, qid: str) -> dict[str, Any]:
+                question = str(item_by_id[qid]["question"])
+                if sys_name == "PI":
+                    return pi_fn(
+                        qid,
+                        question,
+                        family="gtp",
+                        version="2019",
+                        s=pi_settings,
+                        ledger=ledger,
+                        usage_log=usage_log,
+                        out_dir=None,
                     )
-                    break
-
-                hy_pi_pages: int | None = None
-                hy_flag: str | None = None
                 if sys_name == "HY":
-                    hy_pi_pages = resolve_hy_pi_pages(all_records, qid)
-                    hy_flag = hy_k_flag(hy_pi_pages)
+                    pi_pages = resolve_hy_pi_pages(all_records, qid)
+                    return hy_fn(
+                        qid,
+                        question,
+                        all_pages,
+                        pi_distinct_pages=pi_pages,
+                        cache_dir=cache_dir_abs,
+                        s=shared_settings,
+                        ledger=ledger,
+                        usage_log=usage_log,
+                        guard=guard,
+                        out_dir=None,
+                        retrieval_out_dir=None,
+                    )
+                if sys_name == "HY5":
+                    return hy5_fn(
+                        qid,
+                        question,
+                        all_pages,
+                        cache_dir=cache_dir_abs,
+                        s=shared_settings,
+                        usage_log=usage_log,
+                        guard=guard,
+                        out_dir=None,
+                    )
+                if sys_name == "WD":
+                    return wd_fn(
+                        qid,
+                        question,
+                        all_pages=all_pages,
+                        s=shared_settings,
+                        ledger=ledger,
+                        usage_log=usage_log,
+                        out_dir=None,
+                        meta_out_dir=None,
+                    )
+                raise DriverValidationError(f"Unknown system {sys_name!r}")
 
-                for attempt in (1, 2):
-                    try:
-                        raw_res = _invoke_item(sys_name, qid)
-                    except Exception as exc:
-                        info = classify_exception(exc)
-                        if info["kind"] == "immediate_stop":
+            try:
+                for sys_name, qid in remaining:
+                    if stop_file_abs.exists():
+                        final_status = "stopped"
+                        stop_reason = "stop_file"
+                        stop_detail = f"Stop file present: {stop_file_abs}"
+                        _append_event(
+                            events_path,
+                            {"ts_utc": now_utc_iso(), "event": "stop_file_detected", "system": sys_name, "question_id": qid},
+                        )
+                        break
+
+                    hy_pi_pages: int | None = None
+                    hy_flag: str | None = None
+                    if sys_name == "HY":
+                        hy_pi_pages = resolve_hy_pi_pages(all_records, qid)
+                        hy_flag = hy_k_flag(hy_pi_pages)
+
+                    for attempt in (1, 2):
+                        try:
+                            raw_res = _invoke_item(sys_name, qid)
+                        except Exception as exc:
+                            info = classify_exception(exc)
+                            if info["kind"] == "immediate_stop":
+                                _append_event(
+                                    events_path,
+                                    {
+                                        "ts_utc": now_utc_iso(),
+                                        "event": "immediate_stop",
+                                        "system": sys_name,
+                                        "question_id": qid,
+                                        "attempt": attempt,
+                                        "reason": info["reason"],
+                                        "status_code": info["status_code"],
+                                    },
+                                )
+                                raise _AbortRun(f"immediate_stop:{info['reason']}", str(exc)) from exc
+
+                            consec_infra += 1
                             _append_event(
                                 events_path,
                                 {
                                     "ts_utc": now_utc_iso(),
-                                    "event": "immediate_stop",
+                                    "event": "infra_error",
                                     "system": sys_name,
                                     "question_id": qid,
                                     "attempt": attempt,
+                                    "consec_infra": consec_infra,
                                     "reason": info["reason"],
                                     "status_code": info["status_code"],
                                 },
                             )
-                            raise _AbortRun(f"immediate_stop:{info['reason']}", str(exc)) from exc
+                            if attempt == 1:
+                                if consec_infra > MAX_CONSECUTIVE_INFRA:
+                                    raise _AbortRun("consecutive_infra_errors") from exc
+                                infra_retried_items.append(
+                                    {
+                                        "system": sys_name,
+                                        "question_id": qid,
+                                        "reason": info["reason"],
+                                        "status_code": info["status_code"],
+                                    }
+                                )
+                                continue
 
-                        consec_infra += 1
+                            fail_rec = (
+                                _make_hy5_infra_twice_record(question_id=qid, s=shared_settings)
+                                if sys_name == "HY5"
+                                else _make_infra_twice_record(system=sys_name, question_id=qid, effort=effort)
+                            )
+                            write_once_json(part_dir / SYSTEM_DIRS[sys_name] / f"{qid}.json", fail_rec)
+                            all_records[(sys_name, qid)] = fail_rec
+                            completed_in_part += 1
+                            infra_twice_in_part += 1
+                            _append_event(
+                                events_path,
+                                {
+                                    "ts_utc": now_utc_iso(),
+                                    "event": "infra_twice",
+                                    "system": sys_name,
+                                    "question_id": qid,
+                                    "consec_infra": consec_infra,
+                                },
+                            )
+                            if consec_infra > MAX_CONSECUTIVE_INFRA:
+                                raise _AbortRun("consecutive_infra_errors") from exc
+                            break
+
+                        consec_infra = 0
+                        persisted = _persist_system_output(
+                            part_dir=part_dir,
+                            sys_name=sys_name,
+                            qid=qid,
+                            raw_result=raw_res,
+                            all_pages=all_pages,
+                        )
+                        all_records[(sys_name, qid)] = persisted
+                        completed_in_part += 1
+
+                        kind = classify_record(persisted)
+                        if kind == "content_ok":
+                            ok_in_part += 1
+                        elif kind == "content_refusal":
+                            refusal_in_part += 1
+                        else:
+                            content_failed_in_part += 1
+
+                        if sys_name == "HY" and hy_flag is not None and hy_pi_pages is not None:
+                            k_val, _ = k_for(hy_pi_pages)
+                            hy_budget_flags.append(
+                                {
+                                    "question_id": qid,
+                                    "pi_distinct_pages": hy_pi_pages,
+                                    "k": k_val,
+                                    "flag": hy_flag,
+                                }
+                            )
+                        if persisted.get("model_returned"):
+                            gen_models.add(str(persisted["model_returned"]))
+                        if persisted.get("verifier_model_returned"):
+                            ver_models.add(str(persisted["verifier_model_returned"]))
+
                         _append_event(
                             events_path,
                             {
                                 "ts_utc": now_utc_iso(),
-                                "event": "infra_error",
+                                "event": "item_done",
                                 "system": sys_name,
                                 "question_id": qid,
                                 "attempt": attempt,
-                                "consec_infra": consec_infra,
-                                "reason": info["reason"],
-                                "status_code": info["status_code"],
+                                "outcome": kind,
+                                "status": persisted.get("status", "HY5_ok"),
+                                "stop_reason": persisted.get("stop_reason"),
+                                "hy_budget_flag": hy_flag,
                             },
                         )
-                        if attempt == 1:
-                            if consec_infra > MAX_CONSECUTIVE_INFRA:
-                                raise _AbortRun("consecutive_infra_errors") from exc
-                            infra_retried_items.append(
-                                {
-                                    "system": sys_name,
-                                    "question_id": qid,
-                                    "reason": info["reason"],
-                                    "status_code": info["status_code"],
-                                }
-                            )
-                            continue
-
-                        fail_rec = (
-                            _make_hy5_infra_twice_record(question_id=qid, s=shared_settings)
-                            if sys_name == "HY5"
-                            else _make_infra_twice_record(system=sys_name, question_id=qid, effort=effort)
-                        )
-                        write_once_json(part_dir / SYSTEM_DIRS[sys_name] / f"{qid}.json", fail_rec)
-                        all_records[(sys_name, qid)] = fail_rec
-                        completed_in_part += 1
-                        infra_twice_in_part += 1
-                        _append_event(
-                            events_path,
-                            {
-                                "ts_utc": now_utc_iso(),
-                                "event": "infra_twice",
-                                "system": sys_name,
-                                "question_id": qid,
-                                "consec_infra": consec_infra,
-                            },
-                        )
-                        if consec_infra > MAX_CONSECUTIVE_INFRA:
-                            raise _AbortRun("consecutive_infra_errors") from exc
                         break
 
-                    consec_infra = 0
-                    persisted = _persist_system_output(
-                        part_dir=part_dir,
-                        sys_name=sys_name,
-                        qid=qid,
-                        raw_result=raw_res,
-                        all_pages=all_pages,
-                    )
-                    all_records[(sys_name, qid)] = persisted
-                    completed_in_part += 1
+            except _AbortRun as abort:
+                final_status = "stopped"
+                stop_reason = abort.stop_reason
+                stop_detail = abort.detail
+            except Exception as unexpected:
+                final_status = "stopped"
+                stop_reason = f"immediate_stop:{type(unexpected).__name__}"
+                stop_detail = str(unexpected)
 
-                    kind = classify_record(persisted)
-                    if kind == "content_ok":
-                        ok_in_part += 1
-                    elif kind == "content_refusal":
-                        refusal_in_part += 1
-                    else:
-                        content_failed_in_part += 1
+            end_utc = now_utc_iso()
+            if final_status == "stopped":
+                _write_stopped(
+                    stopped_path,
+                    run_name=run_name,
+                    stopped_utc=end_utc,
+                    stop_reason=stop_reason,
+                    consec_infra=consec_infra,
+                )
+            elif is_dev and len(all_records) == len(full_schedule):
+                decision = compute_effort_decision(all_records, dev_ids=order)
+                effort_payload = {
+                    "schema": EFFORT_SCHEMA,
+                    "chosen_effort": decision["chosen_effort"],
+                    "decided_at_utc": end_utc,
+                    "dev_run_dir": str(run_dir),
+                    "golden_manifest_sha256": golden_manifest_sha,
+                    "pdf_sha256": pdf_sha,
+                    "tree_sha256": actual_tree_sha,
+                    "dev_items_checked": decision["dev_items_checked"],
+                    "failed_items": decision["failed_items"],
+                }
+                write_once_json(effort_abs, effort_payload)
+                effort_file_sha = sha256_file(effort_abs)
 
-                    if sys_name == "HY" and hy_flag is not None and hy_pi_pages is not None:
-                        k_val, _ = k_for(hy_pi_pages)
-                        hy_budget_flags.append(
-                            {
-                                "question_id": qid,
-                                "pi_distinct_pages": hy_pi_pages,
-                                "k": k_val,
-                                "flag": hy_flag,
-                            }
-                        )
-                    if persisted.get("model_returned"):
-                        gen_models.add(str(persisted["model_returned"]))
-                    if persisted.get("verifier_model_returned"):
-                        ver_models.add(str(persisted["verifier_model_returned"]))
-
-                    _append_event(
-                        events_path,
-                        {
-                            "ts_utc": now_utc_iso(),
-                            "event": "item_done",
-                            "system": sys_name,
-                            "question_id": qid,
-                            "attempt": attempt,
-                            "outcome": kind,
-                            "status": persisted.get("status", "HY5_ok"),
-                            "stop_reason": persisted.get("stop_reason"),
-                            "hy_budget_flag": hy_flag,
-                        },
-                    )
-                    break
-
-        except _AbortRun as abort:
-            final_status = "stopped"
-            stop_reason = abort.stop_reason
-            stop_detail = abort.detail
-        except Exception as unexpected:
-            final_status = "stopped"
-            stop_reason = f"immediate_stop:{type(unexpected).__name__}"
-            stop_detail = str(unexpected)
-
-        end_utc = now_utc_iso()
-        if final_status == "stopped":
-            write_once_json(
-                stopped_path,
-                {
-                    "schema": "s11-stopped-v1",
-                    "run_name": run_name,
-                    "part_name": part_dir.name,
-                    "stopped_utc": end_utc,
-                    "stop_reason": stop_reason,
-                    "consec_infra": consec_infra,
-                },
-            )
-        elif is_dev and len(all_records) == len(full_schedule):
-            decision = compute_effort_decision(all_records, dev_ids=order)
-            effort_payload = {
-                "schema": EFFORT_SCHEMA,
-                "chosen_effort": decision["chosen_effort"],
-                "decided_at_utc": end_utc,
-                "dev_run_dir": str(run_dir),
-                "golden_manifest_sha256": golden_manifest_sha,
+            manifest_out = {
+                "schema": RUN_MANIFEST_SCHEMA,
+                "run_name": run_name,
+                "mode": mode,
+                "run_number": run_num,
+                "part_name": part_dir.name,
+                "part_number": part_num,
+                "status": final_status,
+                "stop_reason": stop_reason,
+                "stop_detail": stop_detail if final_status == "stopped" else None,
+                "consec_infra_errors_at_end": consec_infra,
+                "start_utc": start_utc,
+                "end_utc": end_utc,
+                "pdf_path": str(pdf_abs),
                 "pdf_sha256": pdf_sha,
+                "tree_path": str(tree_abs),
                 "tree_sha256": actual_tree_sha,
-                "dev_items_checked": decision["dev_items_checked"],
-                "failed_items": decision["failed_items"],
-            }
-            write_once_json(effort_abs, effort_payload)
-            effort_file_sha = sha256_file(effort_abs)
-
-        manifest_out = {
-            "schema": RUN_MANIFEST_SCHEMA,
-            "run_name": run_name,
-            "mode": mode,
-            "run_number": run_num,
-            "part_name": part_dir.name,
-            "part_number": part_num,
-            "status": final_status,
-            "stop_reason": stop_reason,
-            "stop_detail": stop_detail if final_status == "stopped" else None,
-            "consec_infra_errors_at_end": consec_infra,
-            "start_utc": start_utc,
-            "end_utc": end_utc,
-            "pdf_path": str(pdf_abs),
-            "pdf_sha256": pdf_sha,
-            "tree_path": str(tree_abs),
-            "tree_sha256": actual_tree_sha,
-            "frozen_sha256": frozen_shas,
-            "golden_schema": golden_doc["schema"],
-            "golden_manifest_sha256": golden_manifest_sha,
-            "order": {
-                "seed": None if is_dev else f"S11-v1|order|{run_num}",
-                "question_ids": order,
-                "order_sha256": order_sha,
-                "systems": list(systems),
-            },
-            "settings": {
-                "effort": effort,
-                "effort_source": "dev_default_medium" if is_dev else str(effort_abs),
-                "effort_file_sha256": effort_file_sha,
-                "agent_model": shared_settings.agent_model,
-                "verifier_model": shared_settings.verifier_model,
-                "embedding_model": shared_settings.embedding_model,
-                "embedding_deployment": shared_settings.embedding_model,
-                "agent_max_turns": shared_settings.agent_max_turns,
-                "max_pages_per_fetch": shared_settings.max_pages_per_fetch,
-                "max_pages_total": shared_settings.max_pages_total,
-                "agent_max_tokens": shared_settings.agent_max_tokens,
-                "verifier_max_tokens": shared_settings.verifier_max_tokens,
-                "agent_timeout_s": shared_settings.agent_timeout_s,
-                "verifier_timeout_s": shared_settings.verifier_timeout_s,
-                "judge_timeout_s": shared_settings.judge_timeout_s,
-                "anthropic_version": _anthropic_api_version(),
-                "hy_fallback_k": HY_FALLBACK_K,
-                "hy_max_k": HY_MAX_K,
-                "hy5_k": HY5_K,
-                "rrf_k": RRF_K,
-                "bm25_k1": BM25_K1,
-                "bm25_b": BM25_B,
-                "temperature": None,
-                "top_p": None,
-                "top_k": None,
-                "refusal_sentence": EXPECTED_REFUSAL,
-            },
-            "code_and_packages": {
-                "git": _git_head_info(repo_root),
-                "pageindex_commit": installed_pageindex_commit(),
-                "pageindex_pin_sha": PAGEINDEX_PIN_SHA,
-                "python_version": platform.python_version(),
-                "anthropic_sdk_version": _pkg_version("anthropic"),
-                "openai_sdk_version": _pkg_version("openai"),
-                "httpx_version": _pkg_version("httpx"),
-                "litellm_version": _pkg_version("litellm"),
-                **_module_shas(repo_root),
-            },
-            "counts": {
-                "expected_total_items": len(full_schedule),
-                "skipped_prior_items": len(prior_completed),
-                "completed_in_part": completed_in_part,
-                "total_recorded_items": len(all_records),
-                "ok_in_part": ok_in_part,
-                "refusal_in_part": refusal_in_part,
-                "content_failed_in_part": content_failed_in_part,
-                "infra_twice_in_part": infra_twice_in_part,
-                "infra_retried_items": infra_retried_items,
-                "hy_budget_flags": hy_budget_flags,
-                "models_returned": {
-                    "generator": sorted(gen_models),
-                    "verifier": sorted(ver_models),
-                    "azure_embeddings_observed": guard.observed_models,
-                    "azure_model_violations": guard.violations,
+                "frozen_sha256": frozen_shas,
+                "golden_schema": golden_doc["schema"],
+                "golden_manifest_sha256": golden_manifest_sha,
+                "order": {
+                    "seed": None if is_dev else f"S11-v1|order|{run_num}",
+                    "question_ids": order,
+                    "order_sha256": order_sha,
+                    "systems": list(systems),
                 },
-            },
-            "ledger_totals": _ledger_totals(ledger, spent_before),
-        }
-        write_once_json(manifest_path, manifest_out)
-        return manifest_out
+                "settings": {
+                    "effort": effort,
+                    "effort_source": "dev_default_medium" if is_dev else str(effort_abs),
+                    "effort_file_sha256": effort_file_sha,
+                    "agent_model": shared_settings.agent_model,
+                    "verifier_model": shared_settings.verifier_model,
+                    "embedding_model": shared_settings.embedding_model,
+                    "embedding_deployment": shared_settings.embedding_model,
+                    "agent_max_turns": shared_settings.agent_max_turns,
+                    "max_pages_per_fetch": shared_settings.max_pages_per_fetch,
+                    "max_pages_total": shared_settings.max_pages_total,
+                    "agent_max_tokens": shared_settings.agent_max_tokens,
+                    "verifier_max_tokens": shared_settings.verifier_max_tokens,
+                    "agent_timeout_s": shared_settings.agent_timeout_s,
+                    "verifier_timeout_s": shared_settings.verifier_timeout_s,
+                    "judge_timeout_s": shared_settings.judge_timeout_s,
+                    "anthropic_version": _anthropic_api_version(),
+                    "hy_fallback_k": HY_FALLBACK_K,
+                    "hy_max_k": HY_MAX_K,
+                    "hy5_k": HY5_K,
+                    "rrf_k": RRF_K,
+                    "bm25_k1": BM25_K1,
+                    "bm25_b": BM25_B,
+                    "temperature": None,
+                    "top_p": None,
+                    "top_k": None,
+                    "refusal_sentence": EXPECTED_REFUSAL,
+                },
+                "code_and_packages": {
+                    "git": _git_head_info(repo_root),
+                    "pageindex_commit": installed_pageindex_commit(),
+                    "pageindex_pin_sha": PAGEINDEX_PIN_SHA,
+                    "python_version": platform.python_version(),
+                    "sys_version": sys.version,
+                    "anthropic_sdk_version": _pkg_version("anthropic"),
+                    "openai_sdk_version": _pkg_version("openai"),
+                    "httpx_version": _pkg_version("httpx"),
+                    "litellm_version": _pkg_version("litellm"),
+                    **_module_shas(repo_root),
+                },
+                "counts": {
+                    "expected_total_items": len(full_schedule),
+                    "skipped_prior_items": len(prior_completed),
+                    "completed_in_part": completed_in_part,
+                    "total_recorded_items": len(all_records),
+                    "ok_in_part": ok_in_part,
+                    "refusal_in_part": refusal_in_part,
+                    "content_failed_in_part": content_failed_in_part,
+                    "infra_twice_in_part": infra_twice_in_part,
+                    "infra_retried_items": infra_retried_items,
+                    "hy_budget_flags": hy_budget_flags,
+                    "models_returned": {
+                        "generator": sorted(gen_models),
+                        "verifier": sorted(ver_models),
+                        "azure_embeddings_observed": guard.observed_models,
+                        "azure_model_violations": guard.violations,
+                    },
+                },
+                "ledger_totals": _ledger_totals(ledger, spent_before),
+            }
+            write_once_json(manifest_path, manifest_out)
+            return manifest_out
+    except BaseException as exc:
+        if created_part_dir is not None:
+            try:
+                manifest_path = created_part_dir / "run_manifest.json"
+                stopped_path = created_part_dir / "STOPPED"
+                if not (
+                    manifest_path.exists()
+                    or manifest_path.is_symlink()
+                    or stopped_path.exists()
+                    or stopped_path.is_symlink()
+                ):
+                    _write_stopped(
+                        stopped_path,
+                        run_name=run_name,
+                        stopped_utc=now_utc_iso(),
+                        stop_reason=f"unhandled:{type(exc).__name__}",
+                        consec_infra=consec_infra,
+                        exception_chain=_exception_chain(exc),
+                    )
+            except FileExistsError:
+                pass
+            except BaseException as write_error:
+                exc.add_note(f"STOPPED write failed: {type(write_error).__name__}")
+        raise
 
 
 def run_dev(**kwargs: Any) -> dict[str, Any]:

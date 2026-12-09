@@ -494,6 +494,10 @@ def test_atomic_write_flushes_closes_and_replaces_in_same_directory(kit, monkeyp
 @pytest.mark.parametrize('stage', ['temp-open', 'temp-write', 'replace'])
 @pytest.mark.parametrize('succeed', [True, False])
 def test_permission_retries_third_attempt_or_all_five(kit, stage, succeed, monkeypatch):
+    import threading
+
+    orig_sleep = FT.time.sleep
+    test_tid = threading.get_ident()
     app, output = app_for(kit)
     old_file = app.labels_path.read_bytes()
     old_rows = [dict(row) for row in app.rows]
@@ -536,7 +540,13 @@ def test_permission_retries_third_attempt_or_all_five(kit, stage, succeed, monke
         stream = original_temp(*args, **kwargs)
         return WriteFailure(stream) if stage == 'temp-write' else stream
 
-    monkeypatch.setattr(FT.time, 'sleep', delays.append)
+    def fake_sleep(delay):
+        if threading.get_ident() == test_tid:
+            delays.append(delay)
+        else:
+            orig_sleep(delay)
+
+    monkeypatch.setattr(FT.time, 'sleep', fake_sleep)
     if stage == 'replace':
         monkeypatch.setattr(FT.os, 'replace', replace)
     else:
