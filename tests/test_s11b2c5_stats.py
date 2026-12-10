@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from fractions import Fraction
 import hashlib
 import json
@@ -20,6 +20,7 @@ QUESTION, REFERENCE, CLAIM, ANSWER, NOTE = (
 )
 RUNS = ("main_r1", "main_r2", "main_r3")
 SYSTEMS = ("PI", "HY", "WD")
+RAGAS_METRICS = ("faithfulness", "answer_relevancy", "answer_correctness")
 ITEMS = golden.EXPECTED_TEST_IDS
 ANSWERABLE = ITEMS[:golden.TEST_ANSWERABLE_COUNT]
 GOLDEN = "eval/s11/golden_v1.json"
@@ -214,21 +215,88 @@ def _write_judge_validation(tree, *, bad_verdict):
     })
 
 
-def _write_judging_pins(tree):
+def _judge_input(run, system, qid, *, empty_context):
+    from eval.s11.ragas_inputs import compute_ragas_input_sha256
+
+    content = {"user_input": QUESTION, "response": ANSWER, "reference": REFERENCE,
+               "retrieved_contexts": [] if empty_context else [CLAIM]}
+    return {"run_id": run, "system": system, "question_id": qid,
+            **content, "input_sha256": compute_ragas_input_sha256(**content)}
+
+
+def _judge_attempt(
+    run, *, repeat, attempt, status, inputs_sha, inputs, faith_scores, invalid_faithfulness, invalid_all_metrics,
+    attempt_scores,
+):
+    items, validity = [], {}
+    common_score = attempt_scores.get((run, repeat, attempt))
+    for system in SYSTEMS:
+        rows = [row for row in inputs if row["system"] == system]
+        values = faith_scores.get((run, system, repeat, attempt), (0.50,) * len(rows))
+        for row, faith in zip(rows, values, strict=True):
+            metric_values = (faith, 0.50, 0.50) if common_score is None else (common_score,) * len(RAGAS_METRICS)
+            scores = {name: {"value": value, "is_nan": value is None, "error_type": None}
+                      for name, value in zip(RAGAS_METRICS, metric_values, strict=True)}
+            items.append({"run_id": run, "system": system, "question_id": row["question_id"], "repeat": repeat,
+                          "input_sha256": row["input_sha256"], "metrics": scores,
+                          "flags": {"faith_zero_no_context": not row["retrieved_contexts"]}})
+        validity[system] = {}
+        for metric in RAGAS_METRICS:
+            identity = run, system, repeat
+            invalid = identity in invalid_all_metrics or (metric == "faithfulness" and identity in invalid_faithfulness)
+            reason = "no_included_items" if not rows else "nan_or_error" if invalid else None
+            validity[system][metric] = {"valid": reason is None, "reason": reason, "counts": {"included": len(rows)}}
+    manifest = {
+        "status": status, "repeat_invalid": attempt == 2 and status == "infra_failed",
+        "judge": {"id": "primary", "deployment": "gpt-4.1-mini"},
+        "repeat": repeat, "attempt": attempt, "inputs_sha256": inputs_sha, "metric_validity": validity,
+    }
+    return manifest, {"status": status, "items": items, "metrics": {}}
+
+
+def _judging_files(
+    included, *, faith_scores=None, invalid_faithfulness=(), invalid_all_metrics=(), attempts=None,
+    attempt_scores=None, empty_contexts=(),
+):
+    faith_scores = faith_scores or {}
+    attempts = attempts or {}
+    attempt_scores = attempt_scores or {}
+    files = {}
     for run in RUNS:
         prefix = f"judging/{run}"
-        inputs_sha = tree.write(f"{prefix}/inputs/inputs.jsonl", b"")
-        tree.write_json(f"{prefix}/inputs/inputs_manifest.json", {
-            "schema": "s11-judging-inputs-v1", "built_by": "primary", "inputs_sha256": inputs_sha,
-        })
+        rows = [_judge_input(run, system, qid, empty_context=(run, system, qid) in empty_contexts)
+                for system in SYSTEMS for qid in included.get((run, system), ())]
+        raw = b"".join(json.dumps(row).encode() + b"\n" for row in rows)
+        inputs_sha = _sha(raw)
+        files[f"{prefix}/inputs/inputs.jsonl"] = raw
+        files[f"{prefix}/inputs/inputs_manifest.json"] = json.dumps({
+            "schema": "s11-judging-inputs-v1", "built_by": "primary", "inputs_sha256": inputs_sha, "line_count": len(rows),
+        }).encode()
         for repeat in (1, 2, 3):
-            path = f"{prefix}/primary/repeat_{repeat}/attempt_1"
-            tree.write_json(f"{path}/manifest.json", {
-                "status": "completed", "repeat_invalid": False, "judge": {"id": "primary", "deployment": "gpt-4.1-mini"},
-                "repeat": repeat, "attempt": 1, "inputs_sha256": inputs_sha,
-            })
-            tree.write_json(f"{path}/results.json", {"status": "completed", "items": [], "metrics": {}})
-            tree.write(f"{path}/recorder.jsonl", b"")
+            for attempt, status in enumerate(attempts.get((run, repeat), ("completed",)), 1):
+                path = f"{prefix}/primary/repeat_{repeat}/attempt_{attempt}"
+                manifest, results = _judge_attempt(run, repeat=repeat, attempt=attempt, status=status,
+                                                   inputs_sha=inputs_sha, inputs=rows, faith_scores=faith_scores,
+                                                   invalid_faithfulness=invalid_faithfulness,
+                                                   invalid_all_metrics=invalid_all_metrics, attempt_scores=attempt_scores)
+                files[f"{path}/manifest.json"] = json.dumps(manifest).encode()
+                files[f"{path}/results.json"] = json.dumps(results).encode()
+                files[f"{path}/recorder.jsonl"] = b""
+    return files
+
+
+def _write_judging_pins(tree):
+    included = {}
+    for run in RUNS:
+        for system in SYSTEMS:
+            eligible = []
+            for qid in ANSWERABLE:
+                saved, _, _, _ = _answer_and_grade(run, system, qid)
+                if saved["status"] == "ok" and not saved["refusal"]:
+                    eligible.append(qid)
+            included[run, system] = eligible
+    for name, raw in _judging_files(included).items():
+        tree.write(name, raw)
 
 
 @pytest.fixture
@@ -290,7 +358,7 @@ def test_stats_refuses_changed_pin_before_parsing(make_tree, capsys, monkeypatch
     assert not tree.json_report.exists() and not tree.markdown_report.exists()
 
 
-@pytest.mark.parametrize("removed", [SAVED_ANSWER, GRADES_KEY])
+@pytest.mark.parametrize("removed", [SAVED_ANSWER, GRADES_KEY, RESULT])
 def test_stats_refuses_unpinned_required_input(make_tree, capsys, monkeypatch, judging_dependencies, removed):
     tree = make_tree()
     tree.make_unseal(capsys)
@@ -355,6 +423,7 @@ def test_stats_real_mode_uses_verified_snapshot(make_tree, capsys, monkeypatch, 
     def mutate_after_verification(paths):
         verified = verify(paths)
         tree.write(GRADES_CSV, b"altered after verification")
+        tree.write(RESULT, b"altered after verification")
         return verified
 
     monkeypatch.setattr(stats, "_verify_pins", mutate_after_verification)
@@ -363,6 +432,7 @@ def test_stats_real_mode_uses_verified_snapshot(make_tree, capsys, monkeypatch, 
     assert report["fixture"] is False and report["mode"] == "REAL"
     assert report["unseal_record_sha256"] == _sha((tree.root / RECORD).read_bytes())
     assert report["correctness"]["question_means"]["PI"][ITEMS[0]] == {"exact": "1/1", "decimal": 1.0}
+    _assert_cli_ragas(report)
 
 
 def test_wilson_known_value():
@@ -510,6 +580,23 @@ def _assert_hits_and_agreement(report):
         assert regrade["by_type"][kind] == {"n": n, "agreement": n - 1, "changed": 1}
 
 
+def _assert_cli_ragas(report):
+    ragas = report["ragas"]
+    assert set(ragas) == set(RAGAS_METRICS)
+    for metric, block in ragas.items():
+        for system, rollup in block["systems"].items():
+            assert tuple(row["valid_repeat_count"] for row in rollup["runs"].values()) == (3, 3, 3)
+            assert rollup["included_run_count"] == 3 and rollup["strict_drop_count"] == 0
+            assert rollup["label"] == (WD_FAITHFULNESS_LABEL if system == "WD" and metric == "faithfulness" else None)
+            for question in rollup["questions"].values():
+                assert (question["value"], question["run_sd"], question["judge_sd"]) == (0.5, 0.0, 0.0)
+        for comparator, pair in block["comparisons"].items():
+            assert pair["paired_count"] == 12 and pair["dropped_count"] == 0
+            assert pair["mean_absolute_difference"] == pair["judge_sd_used"] == 0.0
+            assert pair["verdict"] == "not separable"
+            assert pair["label"] == (WD_FAITHFULNESS_LABEL if comparator == "WD" and metric == "faithfulness" else None)
+
+
 def test_stats_fixture_writes_complete_report(make_tree, capsys, judging_dependencies):
     tree = make_tree()
     assert tree.invoke(public=True) == 0
@@ -522,13 +609,15 @@ def test_stats_fixture_writes_complete_report(make_tree, capsys, judging_depende
     assert report["metrics_sha256"] == _sha(Path(metrics.__file__).read_bytes())
     assert report["golden_sha256"] == _sha((tree.root / GOLDEN).read_bytes())
     assert report["unseal_record_sha256"] is None
-    for title in ("D46-13 Correctness and refusals", "D46-14 R/C hits", "D46-15 Judge validation agreement",
+    for title in ("D46-13 Correctness and refusals", "D46-14 R/C hits", "D46-14 Ragas", "D46-15 Judge validation agreement",
                   "D46-19 Regrade agreement"):
         assert f"## {title}" in markdown
     assert "hit = (· ∩ U ≠ ∅)" in markdown and "HY5: 1 run" in markdown
     assert "Exact agreement is 14/16" in markdown and "Changed items = 2" in markdown
+    assert WD_FAITHFULNESS_LABEL in markdown and "not separable" in markdown
     _assert_correctness(report)
     _assert_hits_and_agreement(report)
+    _assert_cli_ragas(report)
 
     copy_raw = tree.copy.read_text(encoding="utf-8")
     for text in (out, copy_raw):
@@ -540,3 +629,301 @@ def test_stats_fixture_writes_complete_report(make_tree, capsys, judging_depende
                        "public_copy": str(tree.copy), "public_copy_sha256": _sha(tree.copy.read_bytes()),
                        **hashes, **COUNT_FIELDS}
     assert copy == {**hashes, **COUNT_FIELDS, "written_at_utc": copy["written_at_utc"]}
+
+
+WD_FAITHFULNESS_LABEL = "not like-for-like (whole document as context)"
+R1, R2, R3 = RUNS
+ROLLUP_QIDS = ["A", "B", "C"]
+
+
+def _ragas_fixture(included, *, attempts=None, **options):
+    files = _judging_files(included, attempts=attempts, **options)
+    # On retry, the record pins the earlier manifest and the selected attempt's artifacts.
+    prior_outputs = {
+        f"judging/{run}/primary/repeat_{repeat}/attempt_1/{name}"
+        for (run, repeat), statuses in (attempts or {}).items() if len(statuses) > 1
+        for name in ("results.json", "recorder.jsonl")
+    }
+    pins = {name: _sha(raw) for name, raw in files.items() if name not in prior_outputs}
+    raw = {name: files[name] for name in pins if not name.endswith("/recorder.jsonl")}
+    qids = {qid for ids in included.values() for qid in ids}
+    inputs = stats.CoreInputs(
+        {qid: {"answerable": True} for qid in sorted(qids)},
+        {(run, system, qid): {"status": "ok", "refusal": False}
+         for (run, system), ids in included.items() for qid in ids},
+        {}, [], {}, {},
+    )
+    return stats.VerifiedArtifacts(raw, pins), inputs
+
+
+@pytest.fixture
+def rollup_artifacts(judging_dependencies):
+    included = {
+        (R1, "PI"): ("A", "B"), (R1, "HY"): ("A", "B"), (R1, "WD"): ("A", "B"),
+        (R2, "PI"): ("A",), (R2, "HY"): ("A", "B"), (R2, "WD"): (),
+        (R3, "PI"): ("A", "B", "C"), (R3, "HY"): ("A", "B"), (R3, "WD"): ("A", "B"),
+    }
+    values = {
+        (R1, "PI"): ((0.25, 0.00), (0.50, 0.00), (0.75, 0.00)),
+        (R1, "HY"): ((0.90, 0.90), (0.50, 0.75), (0.75, 0.25)),
+        (R1, "WD"): ((0.75, 0.50), (0.50, 0.25), (0.25, 0.75)),
+        (R2, "PI"): ((0.125,), (0.375,), (0.625,)),
+        (R2, "HY"): ((0.25, 0.25), (0.50, None), (0.75, 0.75)),
+        (R3, "PI"): ((0.875, 0.25, 0.50), (0.50, 0.50, 0.50), (0.25, 0.75, 0.50)),
+        (R3, "HY"): ((0.125, 0.25), (0.25, 0.50), (0.375, 0.75)),
+        (R3, "WD"): ((0.50, 0.25), (0.50, 0.50), (0.50, 0.75)),
+    }
+    faith = {(run, system, repeat, 1): scores for (run, system), rows in values.items()
+             for repeat, scores in enumerate(rows, 1)}
+    for system, repeat_one in (("PI", (0.25, 0.00)), ("HY", (0.25, 0.50)), ("WD", (0.75, 0.50))):
+        faith[R1, system, 1, 2] = repeat_one
+    return _ragas_fixture(
+        included, faith_scores=faith, empty_contexts={(R1, "PI", "B")},
+        attempts={(R1, 1): ("infra_failed", "completed")}, attempt_scores={(R1, 1, 1): 0.90},
+        invalid_all_metrics={(R1, "HY", 3)},
+        invalid_faithfulness={(R1, "WD", 2), (R3, "PI", 2), (R3, "PI", 3),
+                              (R3, "HY", 1), (R3, "HY", 2), (R3, "HY", 3)},
+    )
+
+
+@pytest.fixture
+def rollup_repeats(rollup_artifacts):
+    return stats._load_ragas_repeats(*rollup_artifacts)
+
+
+@pytest.fixture
+def rollup(rollup_artifacts):
+    return stats._summarize_ragas(*rollup_artifacts)
+
+
+def _close(actual, expected):
+    if expected is None:
+        assert actual is None
+    else:
+        assert actual == pytest.approx(expected, abs=1e-6)
+
+
+def test_ragas_all_valid_includes_empty_context_zero(rollup, rollup_repeats):
+    run = rollup["faithfulness"]["systems"]["PI"]["runs"][R1]
+    assert run["valid_repeat_count"] == 3 and run["included"] is True
+    assert run["items"] == {"A": {"value": 0.50, "judge_sd": 0.25}, "B": {"value": 0.0, "judge_sd": 0.0}}
+    for repeat in (1, 2, 3):
+        evidence = rollup_repeats[R1, repeat]
+        assert evidence.scores["PI"]["B"]["flags"]["faith_zero_no_context"] is True
+        assert stats._repeat_values(evidence, "PI", "faithfulness")[0]["B"] == 0.0
+
+
+def test_ragas_system_metric_invalid_repeat_is_excluded(rollup):
+    for metric in RAGAS_METRICS:
+        run = rollup[metric]["systems"]["HY"]["runs"][R1]
+        assert run["valid_repeat_count"] == 2
+        assert run["repeat_validity"]["3"] == {"valid": False, "reason": "nan_or_error", "attempt": 1}
+        expected = (0.375, 0.625) if metric == "faithfulness" else (0.50, 0.50)
+        assert tuple(run["items"][qid]["value"] for qid in ("A", "B")) == expected
+
+
+def test_ragas_exhausted_retry_excludes_repeat_for_all_systems(judging_dependencies):
+    included = {(R1, system): ("A",) for system in SYSTEMS}
+    faith = {(R1, "PI", 1, 1): (0.25,), (R1, "PI", 2, 1): (0.75,)}
+    faith.update({(R1, system, 3, attempt): (0.90,) for system in SYSTEMS for attempt in (1, 2)})
+    report = stats._summarize_ragas(*_ragas_fixture(
+        included, faith_scores=faith, attempts={(R1, 3): ("infra_failed", "infra_failed")},
+    ))
+    for metric, block in report.items():
+        for system, rollup in block["systems"].items():
+            run = rollup["runs"][R1]
+            assert run["valid_repeat_count"] == 2 and run["included"] is True
+            assert rollup["included_run_count"] == rollup["strict_drop_count"] == 1
+            assert run["repeat_validity"]["3"] == {"valid": False, "reason": "repeat_invalid", "attempt": 2}
+            assert run["items"]["A"]["value"] == 0.50
+            sd = 0.353553 if metric == "faithfulness" and system == "PI" else 0.0
+            _close(run["items"]["A"]["judge_sd"], sd)
+
+
+def test_ragas_manifest_metric_invalid_is_local(rollup):
+    faith = rollup["faithfulness"]["systems"]["WD"]["runs"][R1]
+    assert faith["valid_repeat_count"] == 2
+    assert faith["repeat_validity"]["2"]["reason"] == "nan_or_error"
+    assert tuple(faith["items"][qid]["value"] for qid in ("A", "B")) == (0.50, 0.625)
+    for metric in RAGAS_METRICS[1:]:
+        run = rollup[metric]["systems"]["WD"]["runs"][R1]
+        assert run["valid_repeat_count"] == 3 and run["repeat_validity"]["2"]["valid"]
+        assert tuple(run["items"][qid]["value"] for qid in ("A", "B")) == (0.50, 0.50)
+
+
+def test_ragas_nonfinite_item_invalidates_system_metric_repeat(rollup, rollup_repeats):
+    faith = rollup["faithfulness"]["systems"]["HY"]["runs"][R2]
+    assert faith["valid_repeat_count"] == 2
+    assert faith["repeat_validity"]["2"]["reason"] == "nonfinite_or_error"
+    assert tuple(faith["items"][qid]["value"] for qid in ("A", "B")) == (0.50, 0.50)
+    for metric in RAGAS_METRICS[1:]:
+        run = rollup[metric]["systems"]["HY"]["runs"][R2]
+        assert run["valid_repeat_count"] == 3 and run["repeat_validity"]["2"]["valid"]
+        assert tuple(run["items"][qid]["value"] for qid in ("A", "B")) == (0.50, 0.50)
+
+    evidence = rollup_repeats[R2, 2]
+    a, b = (evidence.scores["HY"][qid] for qid in ("A", "B"))
+    missing_value = {**b, "metrics": {**b["metrics"], "faithfulness": {"is_nan": False, "error_type": None}}}
+    for hy_scores in ({"A": a}, {"A": a, "B": missing_value}):
+        changed = replace(evidence, scores={**evidence.scores, "HY": hy_scores})
+        assert stats._repeat_values(changed, "HY", "faithfulness") == (None, "missing_item_score")
+
+
+def test_ragas_retry_replaces_infra_failed_first_attempt(rollup, rollup_repeats, rollup_artifacts):
+    evidence = rollup_repeats[R1, 1]
+    assert evidence.manifest["attempt"] == 2
+    assert stats._repeat_values(evidence, "HY", "faithfulness") == ({"A": 0.25, "B": 0.50}, None)
+    run = rollup["faithfulness"]["systems"]["HY"]["runs"][R1]
+    assert tuple(run["items"][qid]["value"] for qid in ("A", "B")) == (0.375, 0.625)
+
+    artifacts, inputs = rollup_artifacts
+    filename = f"judging/{R1}/primary/repeat_1/attempt_2/results.json"
+    original = artifacts.object(filename)
+    rows = original["items"]
+    for changed in ([*rows, rows[0]], [{**rows[0], "run_id": R2}, *rows[1:]]):
+        raw = json.dumps({**original, "items": changed}).encode()
+        corrupted = replace(artifacts, raw={**artifacts.raw, filename: raw}, digests={**artifacts.digests, filename: _sha(raw)})
+        with pytest.raises(stats.StatsRefused, match="Duplicate or conflicting"):
+            stats._load_ragas_repeats(corrupted, inputs)
+
+
+def test_ragas_no_included_items(rollup):
+    for metric in RAGAS_METRICS:
+        run = rollup[metric]["systems"]["WD"]["runs"][R2]
+        assert run["valid_repeat_count"] == 0 and not run["included"] and run["items"] == {}
+        assert {item["reason"] for item in run["repeat_validity"].values()} == {"no_included_items"}
+
+
+def test_ragas_excludes_all_invalid_runs_and_counts_strict_drops(rollup):
+    faith_counts = {"PI": ((3, 3, 1), 3, 1), "HY": ((2, 2, 0), 2, 2), "WD": ((2, 0, 3), 2, 1)}
+    other_counts = {"PI": ((3, 3, 3), 3, 0), "HY": ((2, 3, 3), 3, 1), "WD": ((3, 0, 3), 2, 0)}
+    for metric, block in rollup.items():
+        expected = faith_counts if metric == "faithfulness" else other_counts
+        for system, (repeats, included, drops) in expected.items():
+            lane = block["systems"][system]
+            assert tuple(run["valid_repeat_count"] for run in lane["runs"].values()) == repeats
+            assert lane["included_run_count"] == included and lane["strict_drop_count"] == drops
+    excluded = rollup["faithfulness"]["systems"]["HY"]["runs"][R3]
+    assert excluded["included"] is False and excluded["items"] == {}
+
+
+def _assert_ragas_comparison(pair, *, differences, paired, dropped, means, counts, used, absolute, threshold, verdict):
+    assert pair["paired_count"] == paired and pair["dropped_count"] == dropped
+    assert pair["differences"] == pytest.approx(differences, abs=1e-6)
+    assert (pair["pi_judge_sd_question_count"], pair["comparator_judge_sd_question_count"]) == counts
+    _close(pair["pi_mean_judge_sd"], means[0])
+    _close(pair["comparator_mean_judge_sd"], means[1])
+    _close(pair["judge_sd_used"], used)
+    _close(pair["mean_absolute_difference"], absolute)
+    _close(pair["threshold"], threshold)
+    assert pair["verdict"] == verdict
+
+
+def test_ragas_pairs_only_questions_with_values_on_both_sides(rollup):
+    comparisons = rollup["faithfulness"]["comparisons"]
+    _assert_ragas_comparison(comparisons["HY"], differences={"A": 7 / 48, "B": -0.4375}, paired=2, dropped=1,
+                             means=(0.125, 0.265165), counts=(2, 2), used=0.265165, absolute=7 / 24,
+                             threshold=0.145833, verdict="not separable")
+    _assert_ragas_comparison(comparisons["WD"], differences={"A": 1 / 12, "B": -0.4375}, paired=2, dropped=1,
+                             means=(0.125, 0.195083), counts=(2, 2), used=0.195083, absolute=25 / 96,
+                             threshold=0.130208, verdict="not separable")
+    assert comparisons["WD"]["label"] == WD_FAITHFULNESS_LABEL
+    for metric in RAGAS_METRICS[1:]:
+        block = rollup[metric]
+        for lane in block["systems"].values():
+            for question in lane["questions"].values():
+                if question["value"] is not None:
+                    assert question["value"] == 0.5
+                for field in ("run_sd", "judge_sd"):
+                    if question[field] is not None:
+                        assert question[field] == 0.0
+        for pair in block["comparisons"].values():
+            assert (pair["paired_count"], pair["dropped_count"]) == (2, 1)
+            assert pair["mean_absolute_difference"] == pair["pi_mean_judge_sd"] == pair["comparator_mean_judge_sd"] == 0.0
+            assert pair["verdict"] == "not separable"
+
+
+def test_ragas_run_and_judge_sd_use_sample_sd_on_the_correct_axis(rollup):
+    systems = rollup["faithfulness"]["systems"]
+    expected_runs = {
+        "PI": {R1: {"A": (0.5, 0.25), "B": (0.0, 0.0)}, R2: {"A": (0.375, 0.25)},
+               R3: {"A": (0.875, None), "B": (0.25, None), "C": (0.5, None)}},
+        "HY": {R1: {"A": (0.375, 0.176777), "B": (0.625, 0.176777)},
+               R2: {"A": (0.5, 0.353553), "B": (0.5, 0.353553)}, R3: {}},
+        "WD": {R1: {"A": (0.5, 0.353553), "B": (0.625, 0.176777)}, R2: {},
+               R3: {"A": (0.5, 0.0), "B": (0.5, 0.25)}},
+    }
+    for system, runs in expected_runs.items():
+        for run, expected in runs.items():
+            scores = systems[system]["runs"][run]["items"]
+            assert scores.keys() == expected.keys()
+            for qid, (mean, judge_sd) in expected.items():
+                _close(scores[qid]["value"], mean)
+                _close(scores[qid]["judge_sd"], judge_sd)
+    expected_questions = {
+        "PI": {"A": (7 / 12, 0.260208, 0.25, 2), "B": (0.125, 0.176777, 0.0, 1), "C": (0.5, None, None, 0)},
+        "HY": {"A": (0.4375, 0.088388, 0.265165, 2), "B": (0.5625, 0.088388, 0.265165, 2)},
+        "WD": {"A": (0.5, 0.0, 0.176777, 2), "B": (0.5625, 0.088388, 0.213388, 2)},
+    }
+    for system, questions in expected_questions.items():
+        for qid, (mean, run_sd, judge_sd, sd_n) in questions.items():
+            row = systems[system]["questions"][qid]
+            _close(row["value"], mean)
+            _close(row["run_sd"], run_sd)
+            _close(row["judge_sd"], judge_sd)
+            assert row["judge_sd_run_count"] == sd_n
+
+
+def test_ragas_judge_sd_na_with_one_valid_repeat(rollup):
+    pi = rollup["faithfulness"]["systems"]["PI"]
+    assert pi["runs"][R3]["valid_repeat_count"] == 1
+    assert pi["questions"]["C"] == {
+        "value": 0.5, "run_sd": None, "included_run_count": 1, "judge_sd": None, "judge_sd_run_count": 0,
+    }
+    for metric in RAGAS_METRICS[1:]:
+        row = rollup[metric]["systems"]["PI"]["questions"]["C"]
+        assert row["run_sd"] is None and row["judge_sd"] == 0.0
+
+
+@pytest.mark.parametrize("scenario", ["below", "above", "exact", "zero", "missing"])
+def test_ragas_separability(judging_dependencies, scenario):
+    cases = {
+        "below": ((0.625, 0.75, 0.875), (0.125, 0.25, 0.375), (0.75, 0.125), (0.25, 0.125), 0.125, 0.5, 0.25, "separable"),
+        "above": ((0.25, 0.50, 0.75), (0.125, 0.25, 0.375), (0.5, 0.25), (0.25, 0.125), 0.25, 0.25, 0.125, "not separable"),
+        "exact": ((0.25, 0.50, 0.75), (0.0, 0.0, 0.0), (0.5, 0.25), (0.0, 0.0), 0.25, 0.5, 0.25, "not separable"),
+        "zero": ((0.50, 0.50, 0.50), (0.50, 0.50, 0.50), (0.5, 0.0), (0.5, 0.0), 0.0, 0.0, 0.0, "not separable"),
+        "missing": ((0.75, 0.25, 0.875), (0.125, 0.25, 0.375), (0.75, None), (0.25, 0.125), None, 0.5, 0.25,
+                    "undefined (no judge SD)"),
+    }
+    pi_scores, hy_scores, pi, hy, used, absolute, threshold, verdict = cases[scenario]
+    scores = {(R1, system, repeat, 1): (value,) for system, values in (("PI", pi_scores), ("HY", hy_scores))
+              for repeat, value in enumerate(values, 1)}
+    invalid = {(R1, "PI", 2), (R1, "PI", 3)} if scenario == "missing" else set()
+    block = stats._summarize_ragas(*_ragas_fixture({(R1, "PI"): ("A",), (R1, "HY"): ("A",)},
+                                                 faith_scores=scores, invalid_faithfulness=invalid))["faithfulness"]
+    for system, expected in (("PI", pi), ("HY", hy)):
+        question = block["systems"][system]["questions"]["A"]
+        _close(question["value"], expected[0])
+        _close(question["judge_sd"], expected[1])
+    _assert_ragas_comparison(block["comparisons"]["HY"], differences={"A": pi[0] - hy[0]}, paired=1, dropped=0,
+                             means=(pi[1], hy[1]), counts=(int(pi[1] is not None), 1), used=used, absolute=absolute,
+                             threshold=threshold, verdict=verdict)
+
+
+def test_ragas_separability_averages_only_defined_paired_question_sds(judging_dependencies):
+    included = {(R1, "PI"): ("A",), (R1, "HY"): ("A", "B"), (R2, "PI"): ("B",)}
+    scores = {
+        (R1, "PI", 1, 1): (0.625,), (R1, "PI", 2, 1): (0.75,), (R1, "PI", 3, 1): (0.875,),
+        (R1, "HY", 1, 1): (0.125, 0.25), (R1, "HY", 2, 1): (0.25, 0.375), (R1, "HY", 3, 1): (0.375, 0.50),
+        (R2, "PI", 1, 1): (0.875,), (R2, "PI", 2, 1): (0.25,), (R2, "PI", 3, 1): (0.125,),
+    }
+    block = stats._summarize_ragas(*_ragas_fixture(included, faith_scores=scores,
+                                                 invalid_faithfulness={(R2, "PI", 2), (R2, "PI", 3)}))["faithfulness"]
+    for system, qid, mean, sd in (("PI", "A", 0.75, 0.125), ("PI", "B", 0.875, None),
+                                  ("HY", "A", 0.25, 0.125), ("HY", "B", 0.375, 0.125)):
+        question = block["systems"][system]["questions"][qid]
+        _close(question["value"], mean)
+        _close(question["judge_sd"], sd)
+    _assert_ragas_comparison(block["comparisons"]["HY"], differences={"A": 0.5, "B": 0.5}, paired=2, dropped=0,
+                             means=(0.125, 0.125), counts=(1, 2), used=0.125, absolute=0.5,
+                             threshold=0.25, verdict="separable")

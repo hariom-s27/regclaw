@@ -109,30 +109,32 @@ class VerifiedArtifacts:
         return _object(self.require(name))
 
 
-def _require_primary_inventory(artifacts: VerifiedArtifacts) -> None:
+def _final_primary_attempt(artifacts: VerifiedArtifacts, run: str, repeat: int) -> str:
+    prefix = f"judging/{run}/primary/repeat_{repeat}"
+    status = artifacts.object(f"{prefix}/attempt_1/manifest.json").get("status")
+    if status == "completed":
+        return f"{prefix}/attempt_1"
+    if status == "infra_failed":
+        return f"{prefix}/attempt_2"
+    raise StatsRefused("Invalid primary attempt in the unseal inventory")
+
+
+def _require_primary_inventory(artifacts: VerifiedArtifacts) -> dict[tuple[str, int], str]:
     from eval.s11.judging import MAIN_RUNS
 
     expected = set()
+    selected = {}
     for run in MAIN_RUNS:
         prefix = f"judging/{run}"
         expected.update(f"{prefix}/inputs/{name}" for name in ("inputs.jsonl", "inputs_manifest.json"))
         for repeat in PRIMARY_REPEATS:
-            repeat_path = f"{prefix}/primary/repeat_{repeat}"
-            first = f"{repeat_path}/attempt_1"
-            first_manifest = f"{first}/manifest.json"
-            expected.add(first_manifest)
-            status = artifacts.object(first_manifest).get("status")
-            if status == "completed":
-                final = first
-            elif status == "infra_failed":
-                final = f"{repeat_path}/attempt_2"
-                artifacts.require(f"{final}/manifest.json")
-                expected.add(f"{final}/manifest.json")
-            else:
-                raise StatsRefused("Invalid primary attempt in the unseal inventory")
-            expected.update(f"{final}/{name}" for name in ("results.json", "recorder.jsonl"))
+            expected.add(f"{prefix}/primary/repeat_{repeat}/attempt_1/manifest.json")
+            final = _final_primary_attempt(artifacts, run, repeat)
+            selected[run, repeat] = final
+            expected.update(f"{final}/{name}" for name in ("manifest.json", "results.json", "recorder.jsonl"))
     if expected != {name for name in artifacts.digests if name.startswith("judging/")}:
         raise StatsRefused("Incomplete primary judging inventory")
+    return selected
 
 
 def _verify_pins(paths: UnsealPaths) -> VerifiedArtifacts:
@@ -165,7 +167,7 @@ def _verify_pins(paths: UnsealPaths) -> VerifiedArtifacts:
             keep = True
         elif JUDGING_ARTIFACT.fullmatch(name):
             path = _within(paths.judging_root / name.removeprefix("judging/"), paths.judging_root)
-            keep = name.endswith("/manifest.json")
+            keep = not name.endswith("/recorder.jsonl")
         else:
             raise StatsRefused("Unexpected artifact in the unseal record")
         if keep:
@@ -208,7 +210,34 @@ def _fixture_artifacts(paths: UnsealPaths) -> VerifiedArtifacts:
                 for source in sorted(folder.glob("*.json")):
                     files[f"runs/{run}/{part.name}/{directory}/{source.name}"] = source
     raw = {name: _within(path, root).read_bytes() for name, path in files.items()}
-    return VerifiedArtifacts(raw, {name: _sha(payload) for name, payload in raw.items()})
+    artifacts = VerifiedArtifacts(raw, {name: _sha(payload) for name, payload in raw.items()})
+
+    def capture(name: str, *, keep: bool = True) -> None:
+        if name in artifacts.digests:
+            return
+        path = _within(root / name, root)
+        if keep:
+            payload = path.read_bytes()
+            artifacts.raw[name] = payload
+            artifacts.digests[name] = _sha(payload)
+        else:
+            artifacts.digests[name] = _sha_file(path)
+
+    for run in MAIN_RUNS:
+        for name in ("inputs.jsonl", "inputs_manifest.json"):
+            capture(f"judging/{run}/inputs/{name}")
+        for repeat in PRIMARY_REPEATS:
+            first = f"judging/{run}/primary/repeat_{repeat}/attempt_1"
+            capture(f"{first}/manifest.json")
+            final = _final_primary_attempt(artifacts, run, repeat)
+            for attempt in {first, final}:
+                stopped = _within(root / attempt, root) / "STOPPED"
+                if stopped.exists() or stopped.is_symlink():
+                    raise StatsRefused("Fixture primary judging attempt is stopped")
+            capture(f"{final}/manifest.json")
+            capture(f"{final}/results.json")
+            capture(f"{final}/recorder.jsonl", keep=False)
+    return artifacts
 
 
 def _golden_items(artifacts: VerifiedArtifacts) -> dict[str, dict[str, Any]]:
@@ -564,6 +593,227 @@ def _summarize_core(inputs: CoreInputs) -> dict[str, object]:
     }
 
 
+def _included_ragas_items(
+    artifacts: VerifiedArtifacts, inputs: CoreInputs,
+) -> dict[tuple[str, str], dict[str, str]]:
+    from eval.s11.judging import INPUTS_SCHEMA, MAIN_RUNS
+    from eval.s11.ragas_inputs import compute_ragas_input_sha256
+
+    expected = {
+        (run, system, qid) for (run, system, qid), row in inputs.records.items()
+        if system in SYSTEMS and inputs.items[qid]["answerable"] and row["status"] == "ok" and not row["refusal"]
+    }
+    included: dict[tuple[str, str], dict[str, str]] = {(run, system): {} for run in MAIN_RUNS for system in SYSTEMS}
+    for run in MAIN_RUNS:
+        name = f"judging/{run}/inputs/inputs.jsonl"
+        rows = artifacts.require(name).splitlines()
+        manifest = artifacts.object(f"judging/{run}/inputs/inputs_manifest.json")
+        if (manifest.get("schema") != INPUTS_SCHEMA or manifest.get("built_by") != "primary"
+                or manifest.get("smoke") or manifest.get("inputs_sha256") != artifacts.digests[name]
+                or type(manifest.get("line_count")) is not int or manifest["line_count"] != len(rows)):
+            raise StatsRefused("Invalid primary judging inputs manifest")
+        for raw in rows:
+            row = _object(raw)
+            system, qid = row.get("system"), row.get("question_id")
+            identity = (run, system, qid)
+            if (row.get("run_id") != run or system not in SYSTEMS or not isinstance(qid, str)
+                    or identity not in expected):
+                raise StatsRefused("Duplicate or unexpected primary judging input")
+            contexts = row.get("retrieved_contexts")
+            if (not isinstance(contexts, list) or any(not isinstance(context, str) for context in contexts)
+                    or any(not isinstance(row.get(field), str) for field in ("user_input", "response", "reference"))):
+                raise StatsRefused("Invalid primary judging input fields")
+            digest = compute_ragas_input_sha256(
+                user_input=row["user_input"], response=row["response"],
+                retrieved_contexts=contexts, reference=row["reference"],
+            )
+            if row.get("input_sha256") != digest:
+                raise StatsRefused("Primary judging item fingerprint does not match")
+            expected.remove(identity)
+            included[run, system][qid] = digest
+    if expected:
+        raise StatsRefused("Primary judging inputs do not cover the eligible answers")
+    return included
+
+
+@dataclass(frozen=True)
+class RepeatEvidence:
+    manifest: dict[str, Any]
+    included: dict[str, dict[str, str]]
+    scores: dict[str, dict[str, dict[str, Any]]]
+
+
+def _load_ragas_repeats(
+    artifacts: VerifiedArtifacts, inputs: CoreInputs,
+) -> dict[tuple[str, int], RepeatEvidence]:
+    from eval.s11.ragas_inputs import JUDGE_CONFIGS
+
+    included = _included_ragas_items(artifacts, inputs)
+    repeats = {}
+    deployment = JUDGE_CONFIGS["primary"].deployment
+    for (run, repeat), final in _require_primary_inventory(artifacts).items():
+        manifest = artifacts.object(f"{final}/manifest.json")
+        result = artifacts.object(f"{final}/results.json")
+        attempt = int(final[-1])
+        status = manifest.get("status")
+        judge = manifest.get("judge")
+        digest = artifacts.digests[f"judging/{run}/inputs/inputs.jsonl"]
+        if (status not in ("completed", "infra_failed") or status != result.get("status")
+                or manifest.get("repeat_invalid") is not (attempt == 2 and status == "infra_failed")
+                or type(manifest.get("repeat")) is not int or manifest["repeat"] != repeat
+                or type(manifest.get("attempt")) is not int or manifest["attempt"] != attempt
+                or not isinstance(judge, dict) or judge.get("id") != "primary" or judge.get("deployment") != deployment
+                or manifest.get("smoke") or manifest.get("inputs_sha256") != digest):
+            raise StatsRefused("Primary judging result and manifest do not match")
+        if attempt == 2:
+            first = final.rsplit("/", 1)[0] + "/attempt_1/manifest.json"
+            if artifacts.object(first).get("inputs_sha256") != digest:
+                raise StatsRefused("Primary judging retry has different inputs")
+        rows = result.get("items")
+        if not isinstance(rows, list):
+            raise StatsRefused("Invalid primary judging result items")
+        expected = {system: included[run, system] for system in SYSTEMS}
+        scores: dict[str, dict[str, dict[str, Any]]] = {system: {} for system in SYSTEMS}
+        for row in rows:
+            if not isinstance(row, dict):
+                raise StatsRefused("Invalid primary judging result item")
+            system, qid = row.get("system"), row.get("question_id")
+            if (row.get("run_id") != run or type(row.get("repeat")) is not int or row["repeat"] != repeat
+                    or system not in SYSTEMS or not isinstance(qid, str) or qid not in expected[system]
+                    or row.get("input_sha256") != expected[system][qid] or qid in scores[system]):
+                raise StatsRefused("Duplicate or conflicting primary judging result item")
+            scores[system][qid] = row
+        repeats[run, repeat] = RepeatEvidence(manifest, expected, scores)
+    return repeats
+
+
+def _repeat_values(
+    evidence: RepeatEvidence, system: str, metric: str,
+) -> tuple[dict[str, float] | None, str | None]:
+    included = evidence.included[system]
+    manifest = evidence.manifest
+    if not included:
+        return None, "no_included_items"
+    if manifest.get("repeat_invalid") is True:
+        return None, "repeat_invalid"
+    if manifest.get("status") != "completed":
+        return None, "attempt_not_completed"
+    validity = manifest.get("metric_validity")
+    by_system = validity.get(system) if isinstance(validity, dict) else None
+    entry = by_system.get(metric) if isinstance(by_system, dict) else None
+    if not isinstance(entry, dict) or entry.get("valid") is not True:
+        reason = entry.get("reason") if isinstance(entry, dict) else None
+        return None, reason if reason in ("nan_or_error", "no_included_items") else "metric_invalid"
+    counts = entry.get("counts")
+    if not isinstance(counts, dict) or type(counts.get("included")) is not int or counts["included"] != len(included):
+        return None, "included_count_mismatch"
+
+    values = {}
+    for qid in included:
+        row = evidence.scores[system].get(qid)
+        metrics_row = row.get("metrics") if row is not None else None
+        score = metrics_row.get(metric) if isinstance(metrics_row, dict) else None
+        if not isinstance(score, dict) or "value" not in score:
+            return None, "missing_item_score"
+        value = score["value"]
+        if (type(value) not in (int, float) or not math.isfinite(value)
+                or score.get("is_nan") is not False or score.get("error_type") is not None):
+            return None, "nonfinite_or_error"
+        # The writer stores empty-context faithfulness as finite zero, so it contributes normally.
+        values[qid] = float(value)
+    return values, None
+
+
+def _mean(values: list[float]) -> float | None:
+    return statistics.mean(values) if values else None
+
+
+def _sample_sd(values: list[float]) -> float | None:
+    return statistics.stdev(values) if len(values) >= 2 else None
+
+
+def _rollup_ragas_metric(
+    repeats: dict[tuple[str, int], RepeatEvidence], system: str, metric: str, qids: list[str],
+) -> dict[str, Any]:
+    from eval.s11.judging import MAIN_RUNS
+    from eval.s11.ragas_inputs import WD_FAITHFULNESS_LABEL
+
+    runs = {}
+    for run in MAIN_RUNS:
+        valid = []
+        validity = {}
+        for repeat in PRIMARY_REPEATS:
+            evidence = repeats[run, repeat]
+            scores, reason = _repeat_values(evidence, system, metric)
+            validity[str(repeat)] = {"valid": scores is not None, "reason": reason, "attempt": evidence.manifest["attempt"]}
+            if scores is not None:
+                valid.append(scores)
+        item_summaries = {}
+        if valid:
+            for qid in valid[0]:
+                values = [scores[qid] for scores in valid]
+                item_summaries[qid] = {"value": statistics.mean(values), "judge_sd": _sample_sd(values)}
+        runs[run] = {"valid_repeat_count": len(valid), "included": bool(valid),
+                     "repeat_validity": validity, "items": item_summaries}
+
+    questions = {}
+    for qid in qids:
+        items = [run["items"][qid] for run in runs.values() if qid in run["items"]]
+        values = [item["value"] for item in items]
+        judge_sds = [item["judge_sd"] for item in items if item["judge_sd"] is not None]
+        questions[qid] = {
+            "value": _mean(values), "run_sd": _sample_sd(values), "included_run_count": len(values),
+            "judge_sd": _mean(judge_sds), "judge_sd_run_count": len(judge_sds),
+        }
+    return {
+        "label": WD_FAITHFULNESS_LABEL if system == "WD" and metric == "faithfulness" else None,
+        "runs": runs, "questions": questions, "included_run_count": sum(run["included"] for run in runs.values()),
+        "strict_drop_count": sum(0 < run["valid_repeat_count"] < len(PRIMARY_REPEATS) for run in runs.values()),
+    }
+
+
+def _ragas_comparison(pi: dict[str, Any], comparator: dict[str, Any], qids: list[str]) -> dict[str, Any]:
+    pi_questions, other_questions = pi["questions"], comparator["questions"]
+    differences = {
+        qid: pi_questions[qid]["value"] - other_questions[qid]["value"] for qid in qids
+        if pi_questions[qid]["value"] is not None and other_questions[qid]["value"] is not None
+    }
+    pi_sds = [pi_questions[qid]["judge_sd"] for qid in differences if pi_questions[qid]["judge_sd"] is not None]
+    other_sds = [other_questions[qid]["judge_sd"] for qid in differences if other_questions[qid]["judge_sd"] is not None]
+    pi_mean, other_mean = _mean(pi_sds), _mean(other_sds)
+    abs_difference = _mean([abs(value) for value in differences.values()])
+    threshold = None if abs_difference is None else 0.5 * abs_difference
+    used = None if pi_mean is None or other_mean is None else max(pi_mean, other_mean)
+    if used is None or threshold is None:
+        verdict = "undefined (no judge SD)"
+    elif abs_difference == 0 or used >= threshold:
+        verdict = "not separable"
+    else:
+        verdict = "separable"
+    return {
+        "label": comparator.get("label"), "paired_count": len(differences), "dropped_count": len(qids) - len(differences),
+        "differences": differences, "mean_absolute_difference": abs_difference, "threshold": threshold,
+        "pi_mean_judge_sd": pi_mean, "pi_judge_sd_question_count": len(pi_sds),
+        "comparator_mean_judge_sd": other_mean, "comparator_judge_sd_question_count": len(other_sds),
+        "judge_sd_used": used, "verdict": verdict,
+    }
+
+
+def _summarize_ragas(artifacts: VerifiedArtifacts, inputs: CoreInputs) -> dict[str, object]:
+    from eval.s11.ragas_inputs import RAGAS_METRICS
+
+    qids = [qid for qid, item in inputs.items.items() if item["answerable"]]
+    repeats = _load_ragas_repeats(artifacts, inputs)
+    report = {}
+    for metric in RAGAS_METRICS:
+        systems = {system: _rollup_ragas_metric(repeats, system, metric, qids) for system in SYSTEMS}
+        report[metric] = {
+            "systems": systems,
+            "comparisons": {other: _ragas_comparison(systems["PI"], systems[other], qids) for other in ("HY", "WD")},
+        }
+    return report
+
+
 def _json_value(value: Any) -> Any:
     if isinstance(value, Fraction):
         return {"exact": f"{value.numerator}/{value.denominator}", "decimal": round(float(value), 6)}
@@ -578,6 +828,66 @@ def _display(value: Fraction | None) -> str:
     if value is None:
         return "undefined"
     return f"{value.numerator}/{value.denominator} ({float(value):.6f})"
+
+
+def _ragas_number(value: float | None) -> str:
+    return "n/a" if value is None else f"{value:.6f}"
+
+
+def _render_ragas(report: dict[str, Any]) -> list[str]:
+    lines = [
+        "", "## D46-14 Ragas", "",
+        "Primary judge only. An included run has at least one valid repeat for the system and metric. "
+        "The strict rule requires all three repeats and the drop count includes only runs retained by the ordinary rule.",
+        "", "Each question mean averages its included run values, and each run value averages its valid repeats. "
+        "Run SD is the sample SD across run values. Judge SD averages the within-run sample SDs that are defined. "
+        "A sample SD requires at least two observations.",
+        "", "Pairing requires a question mean for both systems. Mean judge SD uses paired questions with a defined judge SD. "
+        "Separability uses the larger mean judge SD and half the mean absolute paired difference.",
+    ]
+    for metric, block in report.items():
+        lines.extend([
+            "", f"### {metric.replace('_', ' ').capitalize()}", "",
+            "| System | Run | Valid repeats / planned | Excluded repeat reasons |",
+            "|---|---|---:|---|",
+        ])
+        for system, rollup in block["systems"].items():
+            label = f"{system} ({rollup['label']})" if rollup["label"] else system
+            for run, record in rollup["runs"].items():
+                excluded = ", ".join(f"repeat {repeat}: {entry['reason']}"
+                                     for repeat, entry in record["repeat_validity"].items() if not entry["valid"])
+                lines.append(f"| {label} | {run} | {record['valid_repeat_count']} / {len(PRIMARY_REPEATS)} | {excluded or '—'} |")
+        lines.extend(["", "| System | Included runs | Strict-rule drops |", "|---|---:|---:|"])
+        for system, rollup in block["systems"].items():
+            label = f"{system} ({rollup['label']})" if rollup["label"] else system
+            lines.append(f"| {label} | {rollup['included_run_count']} / {len(rollup['runs'])} | {rollup['strict_drop_count']} |")
+
+        lines.extend([
+            "", "| System | Question | Mean | Included runs | Run SD | Judge SD | Runs with judge SD |",
+            "|---|---|---:|---:|---:|---:|---:|",
+        ])
+        for system, rollup in block["systems"].items():
+            label = f"{system} ({rollup['label']})" if rollup["label"] else system
+            for qid, question in rollup["questions"].items():
+                lines.append(
+                    f"| {label} | {qid} | {_ragas_number(question['value'])} | {question['included_run_count']} | "
+                    f"{_ragas_number(question['run_sd'])} | {_ragas_number(question['judge_sd'])} | {question['judge_sd_run_count']} |"
+                )
+        lines.extend([
+            "", "| Comparison | Paired questions | Dropped questions | PI mean judge SD (n) | Comparator mean judge SD (n) | "
+            "Larger mean judge SD | Mean absolute paired difference | Half that difference | Verdict |",
+            "|---|---:|---:|---:|---:|---:|---:|---:|---|",
+        ])
+        for other, pair in block["comparisons"].items():
+            label = f"PI vs {other} ({pair['label']})" if pair["label"] else f"PI vs {other}"
+            lines.append(
+                f"| {label} | {pair['paired_count']} | {pair['dropped_count']} | "
+                f"{_ragas_number(pair['pi_mean_judge_sd'])} ({pair['pi_judge_sd_question_count']}) | "
+                f"{_ragas_number(pair['comparator_mean_judge_sd'])} ({pair['comparator_judge_sd_question_count']}) | "
+                f"{_ragas_number(pair['judge_sd_used'])} | {_ragas_number(pair['mean_absolute_difference'])} | "
+                f"{_ragas_number(pair['threshold'])} | {pair['verdict']} |"
+            )
+    return lines
 
 
 def _render_markdown(report: dict[str, Any]) -> str:
@@ -632,6 +942,7 @@ def _render_markdown(report: dict[str, Any]) -> str:
                 low, high = row["wilson_95"]
                 lines.append(f"| {system['label']} | {kind} | {row['hits']} / {row['n']} | [{low:.4f}, {high:.4f}] |")
 
+    lines.extend(_render_ragas(report["ragas"]))
     agreement = report["judge_agreement"]
     overall = agreement["overall"]
     lines.extend([
@@ -713,6 +1024,7 @@ def write_stats(
         "metrics_sha256": _sha_file(Path(__file__).with_name("metrics.py")),
         "golden_sha256": artifacts.digests[GOLDEN_PATH], "unseal_record_sha256": artifacts.record_sha,
         **_summarize_core(inputs),
+        "ragas": _summarize_ragas(artifacts, inputs),
     }
     body = _render_markdown(report)
     document = _json_value(report)
