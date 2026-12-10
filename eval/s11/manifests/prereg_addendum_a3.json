@@ -1,0 +1,11 @@
+{
+  "schema": "s11-manifest.v1",
+  "created_utc": "2026-12-10T16:14:19.708122+00:00",
+  "files": [
+    {
+      "path": "specs/S11_PREREG_ADDENDUM_A3.md",
+      "sha256_lf": "8bbe9f3a000855c08419ba055f405aebca1a994b188128ce38bc169d45bf3dad",
+      "bytes_lf": 25714
+    }
+  ]
+}
