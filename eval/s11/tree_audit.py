@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import copy
 from difflib import SequenceMatcher
+from hashlib import sha256
 import json
 from pathlib import Path
 import re
@@ -32,6 +33,12 @@ EXPECTED_ANNEXURE_COUNT = 7
 TITLE_FUZZY_THRESHOLD = 90.0
 PRESENCE_PASS_RATE = 0.95
 START_PASS_RATE = 0.95
+REGISTERED_LEAF_MAX_PAGES = 10
+
+_DECIDER_RULE = (
+    "A3: conditions 1-6 from variant B (final tree); condition 7 from the "
+    "pre-merge snapshot; missing or ambiguous pre-merge snapshot = FAIL"
+)
 
 # S11b2b-20 / D3 named forecast thresholds
 FORECAST_MAX_PAGES_PER_NODE = 10
@@ -827,6 +834,17 @@ def _match_entries_to_nodes(
     return [matched[i] for i in sorted(matched)]
 
 
+def _validate_leaf_limit(max_leaf_pages: int | None) -> None:
+    if max_leaf_pages is not None and (
+        not isinstance(max_leaf_pages, int) or max_leaf_pages != REGISTERED_LEAF_MAX_PAGES
+    ):
+        raise ValueError(f"max_leaf_pages must be None or {REGISTERED_LEAF_MAX_PAGES}")
+
+
+def _leaf_page_count(node: dict[str, Any]) -> int:
+    return int(node["end_index"]) - int(node["start_index"]) + 1
+
+
 def audit_tree_variant(
     structure: list[dict[str, Any]],
     entries: list[dict[str, Any]],
@@ -837,9 +855,10 @@ def audit_tree_variant(
     coverage_start: int = DEFAULT_COVERAGE_START,
     coverage_end: int = DEFAULT_COVERAGE_END,
     expected_annexures: int = EXPECTED_ANNEXURE_COUNT,
-    max_leaf_pages: int = FORECAST_MAX_PAGES_PER_NODE,
+    max_leaf_pages: int | None = REGISTERED_LEAF_MAX_PAGES,
 ) -> dict[str, Any]:
     """Run all 7 structural PASS criteria on one tree view (Variant A, B, or C)."""
+    _validate_leaf_limit(max_leaf_pages)
     numbered = _assign_report_ids(structure)
     nodes_preorder = [n for n, _ in iter_nodes(numbered)]
     leaves = [n for n in nodes_preorder if n["_is_leaf"]]
@@ -887,7 +906,7 @@ def audit_tree_variant(
         s_idx, e_idx = int(lf["start_index"]), int(lf["end_index"])
         if e_idx >= s_idx:
             covered_pages.update(range(s_idx, e_idx + 1))
-            if (e_idx - s_idx + 1) > int(max_leaf_pages):
+            if _leaf_page_count(lf) > REGISTERED_LEAF_MAX_PAGES:
                 oversized_leaf_ids.append(lf["_report_id"])
         else:
             oversized_leaf_ids.append(lf["_report_id"])
@@ -967,7 +986,7 @@ def audit_tree_variant(
             },
             "leaves_le_10_pages": {
                 "pass": cond7_pass,
-                "max_leaf_pages": int(max_leaf_pages),
+                "max_leaf_pages": REGISTERED_LEAF_MAX_PAGES,
                 "oversized_count": len(oversized_leaf_ids),
                 "oversized_leaf_ids": oversized_leaf_ids,
             },
@@ -987,20 +1006,101 @@ def audit_tree_variant(
     }
 
 
-def _extract_pre_merge_structure(pre_merge_payload: Any) -> list[dict[str, Any]]:
+def _extract_pre_merge_structure(
+    pre_merge_payload: Any,
+) -> tuple[list[dict[str, Any]] | None, int | None, int | None, str | None]:
+    """Return Variant C's structure, actual and declared counts, and any decider snapshot error."""
+    if pre_merge_payload is None:
+        return None, None, None, "pre_merge_missing"
     if isinstance(pre_merge_payload, dict) and "snapshots" in pre_merge_payload:
-        snaps = pre_merge_payload.get("snapshots") or []
-        if not snaps:
-            raise ValueError("pre-merge snapshot file has empty 'snapshots'")
-        last = snaps[-1]
+        snapshots = pre_merge_payload["snapshots"]
+        if not isinstance(snapshots, list):
+            raise ValueError("pre-merge snapshot file must have a 'snapshots' list")
+        snapshot_count = len(snapshots)
+        declared_count = pre_merge_payload.get("pre_merge_call_count")
+        call_count = None
+        if isinstance(declared_count, int) and not isinstance(declared_count, bool):
+            call_count = declared_count
+        if snapshot_count == 0:
+            return None, snapshot_count, call_count, "pre_merge_missing"
+        last = snapshots[-1]
         if not isinstance(last, dict) or not isinstance(last.get("structure"), list):
             raise ValueError("pre-merge snapshot entry missing 'structure' list")
         _validate_node_tree(last["structure"], "snapshots[-1].structure")
-        return last["structure"]
+        failure = None if snapshot_count == call_count == 1 else "pre_merge_ambiguous"
+        return last["structure"], snapshot_count, call_count, failure
     if isinstance(pre_merge_payload, dict) and isinstance(pre_merge_payload.get("structure"), list):
         _validate_node_tree(pre_merge_payload["structure"], "pre_merge.structure")
-        return pre_merge_payload["structure"]
+        return pre_merge_payload["structure"], None, None, "pre_merge_ambiguous"
+    if isinstance(pre_merge_payload, list):
+        _validate_node_tree(pre_merge_payload, "pre_merge_tree")
+        return pre_merge_payload, None, None, "pre_merge_ambiguous"
     raise ValueError("Unsupported pre-merge tree payload format")
+
+
+def _oversized_leaf_report(structure: list[dict[str, Any]], *, pre_merge: bool) -> dict[str, Any]:
+    counts_by_reason = {"intro": 0, "unsplit": 0}
+    if not pre_merge:
+        counts_by_reason["merged"] = 0
+    leaves = []
+    for node, _ in iter_nodes(_assign_report_ids(structure)):
+        if not node["_is_leaf"]:
+            continue
+        page_count = _leaf_page_count(node)
+        if page_count <= REGISTERED_LEAF_MAX_PAGES:
+            continue
+        if not pre_merge and node.get("key_items"):
+            reason = "merged"
+        elif node["_is_intro"]:
+            reason = "intro"
+        else:
+            reason = "unsplit"
+        counts_by_reason[reason] += 1
+        leaves.append(
+            {
+                "node_id": node["_report_id"],
+                "start_index": node["start_index"],
+                "end_index": node["end_index"],
+                "page_count": page_count,
+                "reason": reason,
+            }
+        )
+    return {"leaves": leaves, "counts_by_reason": counts_by_reason}
+
+
+def _decider_conditions(
+    final_criteria: dict[str, Any], pre_merge_criteria: dict[str, Any] | None
+) -> list[dict[str, Any]]:
+    expected_annexures = final_criteria["all_annexures_distinct_nodes"]["expected"]
+    final_metrics = (
+        ("presence_95pct", "rate", PRESENCE_PASS_RATE),
+        ("start_within_1_page_95pct", "rate", START_PASS_RATE),
+        ("all_annexures_distinct_nodes", "matched_distinct_nodes", expected_annexures),
+        ("leaf_coverage_no_gaps", "uncovered_count", 0),
+        ("starts_non_decreasing", "break_count", 0),
+        ("end_ge_start_all_nodes", "bad_count", 0),
+    )
+    conditions = [
+        {
+            "condition": number,
+            "value": final_criteria[criterion][value_key],
+            "threshold": threshold,
+            "pass": final_criteria[criterion]["pass"],
+            "source": "variant_b_final",
+        }
+        for number, (criterion, value_key, threshold) in enumerate(final_metrics, start=1)
+    ]
+    leaf_criterion = pre_merge_criteria["leaves_le_10_pages"] if pre_merge_criteria is not None else None
+    conditions.append(
+        {
+            "condition": 7,
+            "value": leaf_criterion["oversized_count"] if leaf_criterion is not None else None,
+            "threshold": 0,
+            "pass": leaf_criterion["pass"] if leaf_criterion is not None else False,
+            "source": "pre_merge",
+        }
+    )
+    return conditions
 
 
 def audit_tree(
@@ -1011,11 +1111,15 @@ def audit_tree(
     coverage_start: int = DEFAULT_COVERAGE_START,
     coverage_end: int = DEFAULT_COVERAGE_END,
     expected_annexures: int = EXPECTED_ANNEXURE_COUNT,
-    max_leaf_pages: int = FORECAST_MAX_PAGES_PER_NODE,
+    max_leaf_pages: int | None = REGISTERED_LEAF_MAX_PAGES,
 ) -> dict[str, Any]:
-    """Validate tree schema (F3) and run Variants A, B, and optional C (pre-merge snapshot, F2)."""
+    """Validate the tree, report the variants, and apply the registered decider."""
+    _validate_leaf_limit(max_leaf_pages)
     schema_info = validate_tree_payload(tree)
     structure = tree["structure"]
+    pre_structure, snapshot_count, call_count, snapshot_failure = _extract_pre_merge_structure(
+        pre_merge_tree
+    )
 
     variant_a = audit_tree_variant(
         structure,
@@ -1026,7 +1130,6 @@ def audit_tree(
         coverage_start=coverage_start,
         coverage_end=coverage_end,
         expected_annexures=expected_annexures,
-        max_leaf_pages=max_leaf_pages,
     )
     variant_b = audit_tree_variant(
         structure,
@@ -1037,16 +1140,12 @@ def audit_tree(
         coverage_start=coverage_start,
         coverage_end=coverage_end,
         expected_annexures=expected_annexures,
-        max_leaf_pages=max_leaf_pages,
     )
 
     variants: dict[str, Any] = {"A": variant_a, "B": variant_b}
-    if pre_merge_tree is not None:
-        if isinstance(pre_merge_tree, list):
-            _validate_node_tree(pre_merge_tree, "pre_merge_tree")
-            pre_structure = pre_merge_tree
-        else:
-            pre_structure = _extract_pre_merge_structure(pre_merge_tree)
+    pre_merge_criteria = None
+    pre_merge_leaf_report = None
+    if pre_structure is not None:
         variants["C"] = audit_tree_variant(
             pre_structure,
             entries,
@@ -1056,13 +1155,31 @@ def audit_tree(
             coverage_start=coverage_start,
             coverage_end=coverage_end,
             expected_annexures=expected_annexures,
-            max_leaf_pages=max_leaf_pages,
         )
+        if snapshot_failure is None:
+            pre_merge_criteria = variants["C"]["criteria"]
+            pre_merge_leaf_report = _oversized_leaf_report(pre_structure, pre_merge=True)
+
+    conditions = _decider_conditions(variant_b["criteria"], pre_merge_criteria)
+    failing_conditions = [condition["condition"] for condition in conditions if not condition["pass"]]
+    fail_reason = snapshot_failure or failing_conditions or None
 
     return {
         "rules_version": TREE_AUDIT_RULES_VERSION,
         "ignored_keys": schema_info["ignored_keys"],
-        "overall_pass": variant_a["pass"],
+        "pass_variant_a": variant_a["pass"],
+        "decider_pass": fail_reason is None,
+        "decider_rule": _DECIDER_RULE,
+        "decider_conditions": conditions,
+        "decider_fail_reason": fail_reason,
+        "leaf_limit_used": REGISTERED_LEAF_MAX_PAGES,
+        "pre_merge_snapshot_count": snapshot_count,
+        "pre_merge_call_count": call_count,
+        "pre_merge_file_sha256": None,
+        "oversized_leaves": {
+            "final": _oversized_leaf_report(structure, pre_merge=False),
+            "pre_merge": pre_merge_leaf_report,
+        },
         "variants": variants,
     }
 
@@ -1082,7 +1199,16 @@ def audit_summary_counts(audit_result: dict[str, Any]) -> dict[str, Any]:
     return {
         "rules_version": audit_result["rules_version"],
         "ignored_keys": audit_result["ignored_keys"],
-        "overall_pass": audit_result["overall_pass"],
+        "pass_variant_a": audit_result["pass_variant_a"],
+        "decider_pass": audit_result["decider_pass"],
+        "decider_rule": audit_result["decider_rule"],
+        "decider_conditions": audit_result["decider_conditions"],
+        "decider_fail_reason": audit_result["decider_fail_reason"],
+        "leaf_limit_used": audit_result["leaf_limit_used"],
+        "pre_merge_snapshot_count": audit_result["pre_merge_snapshot_count"],
+        "pre_merge_call_count": audit_result["pre_merge_call_count"],
+        "pre_merge_file_sha256": audit_result["pre_merge_file_sha256"],
+        "oversized_leaves": audit_result["oversized_leaves"],
         "variants": summary_variants,
     }
 
@@ -1244,6 +1370,10 @@ def _format_contents_shapes_report(diag: dict[str, Any]) -> str:
     return "\n".join(out_lines)
 
 
+def _read_pre_merge_file(path: Path) -> bytes:
+    return path.read_bytes()
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="S11 tree Contents analyzer and structural auditor")
     sub = ap.add_subparsers(dest="command", required=True)
@@ -1335,11 +1465,20 @@ def main(argv: list[str] | None = None) -> int:
 
         tree_payload = json.loads(tree_path.read_text(encoding="utf-8"))
         pre_payload = None
+        pre_merge_file_sha256 = None
         if args.pre_merge_tree is not None:
             pre_path = _require_explicit_path(args.pre_merge_tree, "--pre-merge-tree")
-            pre_payload = json.loads(pre_path.read_text(encoding="utf-8"))
+            try:
+                pre_bytes = _read_pre_merge_file(pre_path)
+                pre_payload = json.loads(pre_bytes.decode("utf-8"))
+            except (OSError, UnicodeError, json.JSONDecodeError):
+                ap.error("--pre-merge-tree must be a readable UTF-8 JSON snapshot file")
+            if not isinstance(pre_payload, (dict, list)):
+                ap.error("--pre-merge-tree must contain a snapshot object or node list")
+            pre_merge_file_sha256 = sha256(pre_bytes).hexdigest()
 
         result = audit_tree(tree_payload, entries, pre_merge_tree=pre_payload)
+        result["pre_merge_file_sha256"] = pre_merge_file_sha256
         write_once_json(out_path, result)
         print(json.dumps(audit_summary_counts(result), indent=2, ensure_ascii=False))
         return 0
@@ -1362,6 +1501,7 @@ __all__ = [
     "FORECAST_MAX_PAGES_PER_NODE",
     "FORECAST_MAX_TOKENS_PER_NODE",
     "IGNORED_TOP_LEVEL_KEYS",
+    "REGISTERED_LEAF_MAX_PAGES",
     "TREE_AUDIT_RULES_VERSION",
     "analyze_contents_shapes",
     "analyze_pdf_contents",
