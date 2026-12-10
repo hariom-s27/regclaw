@@ -120,7 +120,7 @@ def test_normalizer_annexure_guard_and_intro_exclusion():
 
 def test_one_to_one_matching_tie_breaks_and_variants_a_b_c():
     entries, tree = _sample_contents_and_tree()
-    assert tree_audit.audit_tree(tree, entries)["overall_pass"] is True
+    assert tree_audit.audit_tree(tree, entries)["pass_variant_a"] is True
 
     # Merge Section 2 into Section 1 key_items (parent spans 16..25, Section 2 expected at 21)
     sec2_title = tree["structure"][1]["title"]
@@ -207,7 +207,7 @@ def test_audit_failure_modes_coverage_order_range_and_leaf_span():
     gap_tree = json.loads(json.dumps(base_tree))
     gap_tree["structure"][7]["end_index"] = 54  # originally 51..55
     res_gap = tree_audit.audit_tree(gap_tree, entries)
-    assert res_gap["overall_pass"] is False
+    assert res_gap["pass_variant_a"] is False
     assert res_gap["variants"]["A"]["criteria"]["leaf_coverage_no_gaps"]["uncovered_pages"] == [55]
 
     # Oversized leaf (> 10 pages)
@@ -215,14 +215,14 @@ def test_audit_failure_modes_coverage_order_range_and_leaf_span():
     big_tree["structure"][0]["end_index"] = 26  # 16..26 = 11 pages
     res_big = tree_audit.audit_tree(big_tree, entries)
     assert res_big["variants"]["A"]["criteria"]["leaves_le_10_pages"]["oversized_leaf_ids"] == ["0001"]
-    assert res_big["overall_pass"] is False
+    assert res_big["pass_variant_a"] is False
 
     # Decreasing start_index
     dec_tree = json.loads(json.dumps(base_tree))
     dec_tree["structure"][3]["start_index"] = 20
     res_dec = tree_audit.audit_tree(dec_tree, entries)
     assert res_dec["variants"]["A"]["criteria"]["starts_non_decreasing"]["pass"] is False
-    assert res_dec["overall_pass"] is False
+    assert res_dec["pass_variant_a"] is False
 
     # end < start
     bad_range = json.loads(json.dumps(base_tree))
@@ -230,7 +230,7 @@ def test_audit_failure_modes_coverage_order_range_and_leaf_span():
     bad_range["structure"][2]["end_index"] = 27
     res_range = tree_audit.audit_tree(bad_range, entries)
     assert res_range["variants"]["A"]["criteria"]["end_ge_start_all_nodes"]["bad_node_ids"] == ["0003"]
-    assert res_range["overall_pass"] is False
+    assert res_range["pass_variant_a"] is False
 
 
 def test_contents_parser_offset_window_disagreements_and_forecast_d2_d3():
@@ -387,7 +387,7 @@ def test_schema_and_cli_rules_f3_f4_d4(tmp_path, capsys):
         "wrapper_calls",
         "custom_logger_calls",
     ]
-    assert audited["overall_pass"] is True
+    assert audited["pass_variant_a"] is True
 
     # Unknown top-level key rejected
     with pytest.raises(ValueError, match="Unsupported top-level"):
@@ -425,7 +425,7 @@ def test_schema_and_cli_rules_f3_f4_d4(tmp_path, capsys):
     assert "Sensitive guideline description" not in stdout_audit
     assert "Annexure I: Schedule 1" not in stdout_audit
     assert "1. Section 1" not in stdout_audit
-    assert json.loads(stdout_audit)["overall_pass"] is True
+    assert json.loads(stdout_audit)["pass_variant_a"] is True
 
     # Write-once refuses overwrite on existing --out
     with pytest.raises(WriteOnceError):
@@ -1056,7 +1056,7 @@ def test_variant_a_unchanged_on_existing_fixture():
     assert va["criteria"]["start_within_1_page_95pct"]["rate"] == 0.947368
     assert va["criteria"]["start_within_1_page_95pct"]["pass"] is False
     assert va["pass"] is False
-    assert mod_res["overall_pass"] is False
+    assert mod_res["pass_variant_a"] is False
 
     vb = mod_res["variants"]["B"]
     assert vb["criteria"]["presence_95pct"]["matched"] == 20
