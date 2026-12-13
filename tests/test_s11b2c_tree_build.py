@@ -146,7 +146,7 @@ def test_tree_build_refuses_third_build_and_existing_folder(tmp_path, monkeypatc
     fake_classic = _make_fake_classic()
     calls = []
 
-    def fake_build(pdf_arg, settings, *, ledger, usage_log):
+    def fake_build(pdf_arg, settings, *, ledger, usage_log, **_kw):
         calls.append(pdf_arg)
         return {"doc_name": "doc.pdf", "structure": [{"title": "S1", "node_id": "0000", "start_index": 1, "end_index": 2}]}
 
@@ -268,7 +268,7 @@ def test_tree_build_instrument_restored_after_fake_build_tree_raises(tmp_path, m
     orig_merge = fake_classic.merge_tree
     cwd_before = Path.cwd()
 
-    def failing_build(pdf_arg, settings, *, ledger, usage_log):
+    def failing_build(pdf_arg, settings, *, ledger, usage_log, **_kw):
         assert fake_classic.merge_tree is not orig_merge
         raise RuntimeError("simulated build boom")
 
@@ -315,10 +315,11 @@ def test_tree_build_chdir_jsonlogger_manifest_and_zero_leak(tmp_path, monkeypatc
     fake_classic = _make_fake_classic()
     seen = {}
 
-    def fake_build(pdf_arg, settings, *, ledger, usage_log):
+    def fake_build(pdf_arg, settings, *, ledger, usage_log, **kw):
         seen["cwd"] = Path.cwd()
         seen["pdf_arg"] = pdf_arg
         seen["settings"] = settings
+        seen["kw"] = kw
 
         # Simulate PageIndex JsonLogger writing to ./logs/<pdf>_<ts>.json relative to CWD
         Path("logs").mkdir(parents=True, exist_ok=True)
@@ -413,6 +414,26 @@ def test_tree_build_chdir_jsonlogger_manifest_and_zero_leak(tmp_path, monkeypatc
     assert cfg["if_add_node_text"] == "no"
     assert cfg["overrides"] == {"max_page_num_each_node": None, "max_token_num_each_node": None}
 
+    # S11b3 V2-01..03: limit, timeout and N recorded and handed to build_tree.
+    assert cfg["litellm_max_tokens"] == 32000
+    assert cfg["litellm_timeout_s"] == 1200
+    assert cfg["max_concurrency"] == 4
+    assert seen["kw"] == {"litellm_timeout_s": 1200, "max_concurrency": 4}
+    assert seen["settings"].litellm_max_tokens == 32000
+
+    # S11b3 V2-05: raw + LF shas of tree.json and of the pre-merge snapshot.
+    from eval.s11.freeze import normalise_lf
+
+    tree_raw = tree_path.read_bytes()
+    snap_raw = snap_path.read_bytes()
+    assert manifest["tree_sha256_raw"] == hashlib.sha256(tree_raw).hexdigest() == manifest["tree_sha256"]
+    assert manifest["tree_sha256_lf"] == hashlib.sha256(normalise_lf(tree_raw)).hexdigest()
+    assert manifest["pre_merge_snapshot_sha256_raw"] == hashlib.sha256(snap_raw).hexdigest()
+    assert manifest["pre_merge_snapshot_sha256_lf"] == hashlib.sha256(normalise_lf(snap_raw)).hexdigest()
+    out_obj = json.loads(stdout)
+    assert out_obj["config"]["max_concurrency"] == 4
+    assert out_obj["tree_sha256_lf"] == manifest["tree_sha256_lf"]
+
     totals = manifest["ledger_totals"]
     assert Decimal(totals["spent_usd_before"]) == Decimal("0")
     assert Decimal(totals["spent_usd_after"]) == Decimal("0.007")
@@ -432,7 +453,7 @@ def test_tree_build_k4_cli_overrides_recorded_and_printed(tmp_path, monkeypatch,
     builds_root = tmp_path / "k4_builds"
     captured_settings = []
 
-    def fake_build(pdf_arg, settings, *, ledger, usage_log):
+    def fake_build(pdf_arg, settings, *, ledger, usage_log, **_kw):
         captured_settings.append(settings)
         return {"doc_name": "doc.pdf", "structure": [{"title": "S1", "node_id": "0000", "start_index": 1, "end_index": 2}]}
 
@@ -559,3 +580,85 @@ def test_tree_build_subprocess_import_and_pageindex_compat():
     assert opt.max_token_num_each_node == 20000
     assert opt.if_add_node_summary == "yes"
     assert opt.if_add_node_text == "no"
+
+
+# --------------------------------------------------------------------------- S11b3 (V2-01, V2-03, R-08)
+
+def _cli_args(tmp_path, builds_root, *extra):
+    return [
+        "build",
+        "--pdf",
+        str(_dummy_pdf(tmp_path)),
+        "--builds-root",
+        str(builds_root),
+        "--real",
+        *extra,
+        "--ledger",
+        str(tmp_path / "ledger.jsonl"),
+        "--usage-log",
+        str(tmp_path / "usage.jsonl"),
+        "--lock",
+        str(tmp_path / "s11.lock"),
+    ]
+
+
+def test_v2_01_tree_limit_32000_in_settings_and_backend(monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "pageindex"))
+    import pi_common
+
+    assert tree_build.TREE_LITELLM_MAX_TOKENS == 32000
+    assert tree_build.TREE_LITELLM_TIMEOUT_S == 1200
+    assert not hasattr(tree_build, "REGISTERED_LITELLM_MAX_TOKENS")
+    s = tree_build.build_registered_settings()
+    assert s.litellm_max_tokens == 32000
+    # pi_common.py:208 -> the backend hook merges this into every tree call; the wrapper reserves it.
+    assert pi_common.index_backend(s) == {"max_tokens": 32000}
+
+
+def test_v2_03_max_concurrency_option_recorded_and_bounded(tmp_path, monkeypatch):
+    monkeypatch.delenv("REGCLAW_STUB", raising=False)
+    received = []
+
+    def fake_build(pdf_arg, settings, *, ledger, usage_log, **kw):
+        received.append(kw)
+        return {"doc_name": "doc.pdf", "structure": [{"title": "S1", "node_id": "0000", "start_index": 1, "end_index": 2}]}
+
+    _patch_build_env(monkeypatch, _make_fake_classic(), fake_build)
+    root_ok = tmp_path / "mc_ok"
+    assert tree_build.main(_cli_args(tmp_path, root_ok, "--max-concurrency", "8")) == 0
+    manifest = json.loads((root_ok / "build_1" / "build_manifest.json").read_text(encoding="utf-8"))
+    assert manifest["config"]["max_concurrency"] == 8
+    assert received == [{"litellm_timeout_s": 1200, "max_concurrency": 8}]
+
+    # R-01 bounds 2..64: 1, 0 and 65 are refused before any folder exists or build_tree runs.
+    for bad in ("1", "0", "65"):
+        bad_root = tmp_path / f"mc_bad_{bad}"
+        assert tree_build.main(_cli_args(tmp_path, bad_root, "--max-concurrency", bad)) == 2
+        assert not bad_root.exists()
+    assert len(received) == 1
+
+    assert tree_build.DEFAULT_MAX_CONCURRENCY == 4
+    for edge in (2, 64):
+        assert tree_build._validate_max_concurrency(edge) == edge
+
+
+def test_r08_cli_has_no_stub_bypass_and_still_refuses(tmp_path, monkeypatch, capsys):
+    calls = []
+    _patch_build_env(monkeypatch, _make_fake_classic(), lambda *a, **k: calls.append(a) or {"structure": []})
+    builds_root = tmp_path / "r08"
+
+    # The test hook is keyword-only on run_tree_build; the CLI does not accept it.
+    with pytest.raises(SystemExit) as err:
+        tree_build.main([*_cli_args(tmp_path, builds_root), "--allow-stub-for-test"])
+    assert err.value.code == 2
+
+    # REGCLAW_STUB set (autouse fixture) + --real -> refused; an env var named like the hook changes nothing.
+    monkeypatch.setenv("ALLOW_STUB_FOR_TEST", "1")
+    monkeypatch.setenv("REGCLAW_ALLOW_STUB_FOR_TEST", "1")
+    assert tree_build.main(_cli_args(tmp_path, builds_root)) == 2
+    # No --real (stub unset) -> refused.
+    monkeypatch.delenv("REGCLAW_STUB", raising=False)
+    args_no_real = [a for a in _cli_args(tmp_path, builds_root) if a != "--real"]
+    assert tree_build.main(args_no_real) == 2
+    assert not builds_root.exists()
+    assert calls == []

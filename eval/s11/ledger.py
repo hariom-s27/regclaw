@@ -645,7 +645,27 @@ USAGE_FIELDS = (
     "call_id",
     "effort",
     "thinking_tokens",
+    "ratelimit_requests_limit",
+    "ratelimit_requests_remaining",
+    "ratelimit_input_tokens_limit",
+    "ratelimit_input_tokens_remaining",
+    "ratelimit_output_tokens_limit",
+    "ratelimit_output_tokens_remaining",
+    "retry_after_s",
+    "retry_wait_s",
 )
+
+
+def _opt_int(val: Any) -> int | None:
+    if val is None or isinstance(val, bool):
+        return None
+    return int(val)
+
+
+def _opt_float(val: Any) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    return float(val)
 
 
 class UsageLogger:
@@ -676,6 +696,14 @@ class UsageLogger:
         call_id: str,
         effort: str | None = None,
         thinking_tokens: int | None = None,
+        ratelimit_requests_limit: int | None = None,
+        ratelimit_requests_remaining: int | None = None,
+        ratelimit_input_tokens_limit: int | None = None,
+        ratelimit_input_tokens_remaining: int | None = None,
+        ratelimit_output_tokens_limit: int | None = None,
+        ratelimit_output_tokens_remaining: int | None = None,
+        retry_after_s: float | None = None,
+        retry_wait_s: float | None = None,
     ) -> dict[str, Any]:
         row = {
             "ts_utc": now_utc_iso(),
@@ -697,6 +725,14 @@ class UsageLogger:
             "call_id": str(call_id),
             "effort": None if effort is None else str(effort),
             "thinking_tokens": None if thinking_tokens is None or isinstance(thinking_tokens, bool) else int(thinking_tokens),
+            "ratelimit_requests_limit": _opt_int(ratelimit_requests_limit),
+            "ratelimit_requests_remaining": _opt_int(ratelimit_requests_remaining),
+            "ratelimit_input_tokens_limit": _opt_int(ratelimit_input_tokens_limit),
+            "ratelimit_input_tokens_remaining": _opt_int(ratelimit_input_tokens_remaining),
+            "ratelimit_output_tokens_limit": _opt_int(ratelimit_output_tokens_limit),
+            "ratelimit_output_tokens_remaining": _opt_int(ratelimit_output_tokens_remaining),
+            "retry_after_s": _opt_float(retry_after_s),
+            "retry_wait_s": _opt_float(retry_wait_s),
         }
         with self._lock:
             _append_jsonl_locked(self.path, row)

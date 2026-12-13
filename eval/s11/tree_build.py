@@ -29,6 +29,7 @@ from eval.s11.ledger import (  # noqa: E402
     paid_lock,
     write_once_json,
 )
+from eval.s11.tree_freeze import file_shas  # noqa: E402
 from eval.s11.tree_instrument import instrument_tree_build  # noqa: E402
 from pi_common import (  # noqa: E402
     PAGEINDEX_PIN_SHA,
@@ -53,8 +54,13 @@ REGISTERED_IF_ADD_NODE_ID = "yes"
 REGISTERED_IF_ADD_NODE_SUMMARY = "yes"
 REGISTERED_IF_ADD_DOC_DESCRIPTION = "yes"
 REGISTERED_IF_ADD_NODE_TEXT = "no"
-REGISTERED_LITELLM_MAX_TOKENS = 16000
 REGISTERED_TREE_RESERVE_MAX_TOKENS = 32000
+# S11b3 V2-01..03: tree-lane LiteLLM output limit, per-call timeout, and concurrency limit N.
+TREE_LITELLM_MAX_TOKENS = 32000
+TREE_LITELLM_TIMEOUT_S = 1200
+DEFAULT_MAX_CONCURRENCY = 4
+MAX_CONCURRENCY_MIN = 2
+MAX_CONCURRENCY_MAX = 64
 
 _BUILD_DIR_RE = re.compile(r"^build_(\d+)$")
 
@@ -107,9 +113,17 @@ def build_registered_settings(
         if_add_node_summary=REGISTERED_IF_ADD_NODE_SUMMARY,
         if_add_doc_description=REGISTERED_IF_ADD_DOC_DESCRIPTION,
         if_add_node_text=REGISTERED_IF_ADD_NODE_TEXT,
-        litellm_max_tokens=REGISTERED_LITELLM_MAX_TOKENS,
+        litellm_max_tokens=TREE_LITELLM_MAX_TOKENS,
         tree_reserve_max_tokens=REGISTERED_TREE_RESERVE_MAX_TOKENS,
     )
+
+
+def _validate_max_concurrency(val: int) -> int:
+    if isinstance(val, bool) or not isinstance(val, int) or not MAX_CONCURRENCY_MIN <= val <= MAX_CONCURRENCY_MAX:
+        raise ValueError(
+            f"max_concurrency must be an integer in {MAX_CONCURRENCY_MIN}..{MAX_CONCURRENCY_MAX}, got {val!r}"
+        )
+    return int(val)
 
 
 def _check_real_mode(*, real: bool, allow_stub_for_test: bool) -> None:
@@ -209,6 +223,7 @@ def run_tree_build(
     real: bool = False,
     max_page_num_each_node: int | None = None,
     max_token_num_each_node: int | None = None,
+    max_concurrency: int = DEFAULT_MAX_CONCURRENCY,
     ledger_path: Path | str | None = None,
     usage_log_path: Path | str | None = None,
     lock_path: Path | str | None = None,
@@ -217,12 +232,16 @@ def run_tree_build(
     classic_mod: Any | None = None,
     build_dir_override: Path | str | None = None,
 ) -> dict[str, Any]:
-    """Execute one write-once instrumented PageIndex build inside contextlib.chdir(build_dir)."""
+    """Execute one write-once instrumented PageIndex build inside contextlib.chdir(build_dir).
+
+    allow_stub_for_test is a keyword-only test hook (R-08): no CLI option or environment variable sets it.
+    """
     _check_real_mode(real=real, allow_stub_for_test=allow_stub_for_test)
     settings = build_registered_settings(
         max_page_num_each_node=max_page_num_each_node,
         max_token_num_each_node=max_token_num_each_node,
     )
+    eff_max_concurrency = _validate_max_concurrency(max_concurrency)
 
     caller_cwd = Path.cwd()
     pdf_abs = _resolve_abs_path(pdf_path, caller_cwd)
@@ -269,12 +288,16 @@ def run_tree_build(
                     settings,
                     ledger=ledger,
                     usage_log=usage_log,
+                    litellm_timeout_s=TREE_LITELLM_TIMEOUT_S,
+                    max_concurrency=eff_max_concurrency,
                 )
 
         end_utc = now_utc_iso()
         _finalize_build_log(build_dir, build_log_path)
         write_once_json(tree_path, tree_result)
         tree_sha256 = hashlib.sha256(tree_path.read_bytes()).hexdigest()
+        tree_shas = file_shas(tree_path)
+        snapshot_shas = file_shas(snapshot_path) if snapshot_path.is_file() else {"sha256_raw": None, "sha256_lf": None}
 
         manifest = {
             "schema": BUILD_MANIFEST_SCHEMA,
@@ -295,6 +318,8 @@ def run_tree_build(
                 "if_add_node_text": settings.if_add_node_text,
                 "litellm_max_tokens": settings.litellm_max_tokens,
                 "tree_reserve_max_tokens": settings.tree_reserve_max_tokens,
+                "litellm_timeout_s": TREE_LITELLM_TIMEOUT_S,
+                "max_concurrency": eff_max_concurrency,
                 "overrides": {
                     "max_page_num_each_node": max_page_num_each_node,
                     "max_token_num_each_node": max_token_num_each_node,
@@ -309,6 +334,10 @@ def run_tree_build(
             "pre_merge_snapshot": str(snapshot_path),
             "tree_path": str(tree_path),
             "tree_sha256": tree_sha256,
+            "tree_sha256_raw": tree_shas["sha256_raw"],
+            "tree_sha256_lf": tree_shas["sha256_lf"],
+            "pre_merge_snapshot_sha256_raw": snapshot_shas["sha256_raw"],
+            "pre_merge_snapshot_sha256_lf": snapshot_shas["sha256_lf"],
             "counts": _build_counts(tree_result, inst_state),
             "ledger_totals": _ledger_totals(ledger, spent_before),
         }
@@ -330,6 +359,10 @@ def format_build_summary(manifest: dict[str, Any]) -> str:
         "end_utc": manifest["end_utc"],
         "build_log": Path(manifest["build_log"]).name,
         "tree_sha256": manifest["tree_sha256"],
+        "tree_sha256_raw": manifest["tree_sha256_raw"],
+        "tree_sha256_lf": manifest["tree_sha256_lf"],
+        "pre_merge_snapshot_sha256_raw": manifest["pre_merge_snapshot_sha256_raw"],
+        "pre_merge_snapshot_sha256_lf": manifest["pre_merge_snapshot_sha256_lf"],
         "counts": manifest["counts"],
         "ledger_totals": manifest["ledger_totals"],
     }
@@ -350,6 +383,13 @@ def main(argv: list[str] | None = None) -> int:
     p_build.add_argument("--real", action="store_true", help="Required explicit flag confirming a live real-mode build")
     p_build.add_argument("--max-page-num-each-node", type=int, default=None, help="K4 override for max_page_num_each_node (default: 10)")
     p_build.add_argument("--max-token-num-each-node", type=int, default=None, help="K4 override for max_token_num_each_node (default: 20000)")
+    p_build.add_argument(
+        "--max-concurrency",
+        type=int,
+        default=DEFAULT_MAX_CONCURRENCY,
+        help=f"Max concurrent tree-lane LiteLLM calls, {MAX_CONCURRENCY_MIN}-{MAX_CONCURRENCY_MAX} "
+        f"(N-1 async + 1 sync slot; default: {DEFAULT_MAX_CONCURRENCY})",
+    )
     p_build.add_argument("--ledger", default=str(default_ledger), help="Cost ledger JSONL path")
     p_build.add_argument("--usage-log", default=str(default_usage), help="Usage log JSONL path")
     p_build.add_argument("--lock", default=str(default_lock), help="Paid lock file path")
@@ -365,6 +405,7 @@ def main(argv: list[str] | None = None) -> int:
             real=args.real,
             max_page_num_each_node=args.max_page_num_each_node,
             max_token_num_each_node=args.max_token_num_each_node,
+            max_concurrency=args.max_concurrency,
             ledger_path=args.ledger,
             usage_log_path=args.usage_log,
             lock_path=args.lock,
@@ -391,20 +432,24 @@ __all__ = [
     "BUILD_MANIFEST_SCHEMA",
     "BuildLimitError",
     "DEFAULT_BUILDS_ROOT",
+    "DEFAULT_MAX_CONCURRENCY",
     "MAX_BUILDS",
+    "MAX_CONCURRENCY_MAX",
+    "MAX_CONCURRENCY_MIN",
     "REGISTERED_IF_ADD_DOC_DESCRIPTION",
     "REGISTERED_IF_ADD_NODE_ID",
     "REGISTERED_IF_ADD_NODE_SUMMARY",
     "REGISTERED_IF_ADD_NODE_TEXT",
     "REGISTERED_INDEX_MODE",
     "REGISTERED_INDEX_MODEL",
-    "REGISTERED_LITELLM_MAX_TOKENS",
     "REGISTERED_MAX_PAGE_NUM_EACH_NODE",
     "REGISTERED_MAX_TOKEN_NUM_EACH_NODE",
     "REGISTERED_SUMMARY_MODEL",
     "REGISTERED_TOC_CHECK_PAGE_NUM",
     "REGISTERED_TREE_RESERVE_MAX_TOKENS",
     "RealModeRequiredError",
+    "TREE_LITELLM_MAX_TOKENS",
+    "TREE_LITELLM_TIMEOUT_S",
     "build_registered_settings",
     "format_build_summary",
     "main",

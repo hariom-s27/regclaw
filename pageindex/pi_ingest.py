@@ -40,8 +40,12 @@ def _pageindex_version() -> str:
 
 
 def build_tree(pdf_path: str, s: Settings, *, allow_unpinned: bool | None = None,
-               ledger=None, usage_log=None, settle_timeout_s: float = 10.0) -> dict:
+               ledger=None, usage_log=None, settle_timeout_s: float = 10.0,
+               litellm_timeout_s: float | None = None, max_concurrency: int | None = None) -> dict:
     """Run PageIndex in-process. Returns PageIndex's output dict (plus open_reservations).
+
+    S11b3: litellm_timeout_s (V2-02) and max_concurrency (V2-03) go to the tree-lane wrapper only when
+    given (eval/s11/tree_build.py always passes them); None keeps the earlier behaviour.
 
     R22 (PageIndex 50a71b6): PageIndex's default mode is now "flash", so the standard
     (LLM-built tree) pipeline is called directly via page_index_main; flash runs only when
@@ -67,6 +71,8 @@ def build_tree(pdf_path: str, s: Settings, *, allow_unpinned: bool | None = None
             usage_log,
             tree_reserve_max_tokens=s.tree_reserve_max_tokens,
             settle_timeout_s=settle_timeout_s,
+            call_timeout_s=litellm_timeout_s,
+            max_concurrency=max_concurrency,
         ) as hook_state:
             try:
                 if s.index_mode == "flash":

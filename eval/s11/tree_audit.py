@@ -19,6 +19,7 @@ if str(ROOT / "pageindex") not in sys.path:
     sys.path.insert(0, str(ROOT / "pageindex"))
 
 from eval.s11.ledger import write_once_json  # noqa: E402
+from eval.s11.tree_freeze import shas_of_bytes  # noqa: E402
 from parser_parity import pymupdf_pages, pypdf2_pages  # noqa: E402
 from pi_common import iter_nodes  # noqa: E402
 
@@ -1176,6 +1177,9 @@ def audit_tree(
         "pre_merge_snapshot_count": snapshot_count,
         "pre_merge_call_count": call_count,
         "pre_merge_file_sha256": None,
+        "pre_merge_file_sha256_lf": None,
+        "tree_file_sha256_raw": None,
+        "tree_file_sha256_lf": None,
         "oversized_leaves": {
             "final": _oversized_leaf_report(structure, pre_merge=False),
             "pre_merge": pre_merge_leaf_report,
@@ -1208,6 +1212,9 @@ def audit_summary_counts(audit_result: dict[str, Any]) -> dict[str, Any]:
         "pre_merge_snapshot_count": audit_result["pre_merge_snapshot_count"],
         "pre_merge_call_count": audit_result["pre_merge_call_count"],
         "pre_merge_file_sha256": audit_result["pre_merge_file_sha256"],
+        "pre_merge_file_sha256_lf": audit_result.get("pre_merge_file_sha256_lf"),
+        "tree_file_sha256_raw": audit_result.get("tree_file_sha256_raw"),
+        "tree_file_sha256_lf": audit_result.get("tree_file_sha256_lf"),
         "oversized_leaves": audit_result["oversized_leaves"],
         "variants": summary_variants,
     }
@@ -1464,8 +1471,10 @@ def main(argv: list[str] | None = None) -> int:
             raise SystemExit("Either --pdf or --contents-json is required for audit")
 
         tree_payload = json.loads(tree_path.read_text(encoding="utf-8"))
+        tree_file_shas = shas_of_bytes(tree_path.read_bytes())
         pre_payload = None
         pre_merge_file_sha256 = None
+        pre_merge_file_sha256_lf = None
         if args.pre_merge_tree is not None:
             pre_path = _require_explicit_path(args.pre_merge_tree, "--pre-merge-tree")
             try:
@@ -1476,9 +1485,13 @@ def main(argv: list[str] | None = None) -> int:
             if not isinstance(pre_payload, (dict, list)):
                 ap.error("--pre-merge-tree must contain a snapshot object or node list")
             pre_merge_file_sha256 = sha256(pre_bytes).hexdigest()
+            pre_merge_file_sha256_lf = shas_of_bytes(pre_bytes)["sha256_lf"]
 
         result = audit_tree(tree_payload, entries, pre_merge_tree=pre_payload)
         result["pre_merge_file_sha256"] = pre_merge_file_sha256
+        result["pre_merge_file_sha256_lf"] = pre_merge_file_sha256_lf
+        result["tree_file_sha256_raw"] = tree_file_shas["sha256_raw"]
+        result["tree_file_sha256_lf"] = tree_file_shas["sha256_lf"]
         write_once_json(out_path, result)
         print(json.dumps(audit_summary_counts(result), indent=2, ensure_ascii=False))
         return 0

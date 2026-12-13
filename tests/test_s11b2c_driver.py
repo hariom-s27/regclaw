@@ -24,6 +24,7 @@ from eval.s11 import driver as s11_driver
 from eval.s11 import hybrid as s11_hybrid
 from eval.s11 import whole_doc as s11_wd
 from eval.s11.freeze import freeze_manifest
+from eval.s11.tree_freeze import TREE_FREEZE_SCHEMA, file_shas
 from eval.s11.golden import (
     EXPECTED_DEV_IDS,
     EXPECTED_PAGE_CONVENTION,
@@ -169,6 +170,20 @@ def _setup_fixture_repo(tmp_path: Path) -> dict[str, Any]:
     golden_manifest_rel = "eval/s11/manifests/golden_v1.json"
     freeze_manifest([golden_rel], golden_manifest_rel, root=tmp_path, now="2026-11-27T00:00:00Z")
 
+    # S11b3 V2-05: the driver's tree check also needs the tree-freeze manifest (LF sha of tree.json).
+    tree_manifest_path = tmp_path / s11_driver.DEFAULT_TREE_FREEZE_MANIFEST_PATH
+    tree_manifest_path.write_text(
+        json.dumps(
+            {
+                "schema": TREE_FREEZE_SCHEMA,
+                "files": {"tree": {"path": "tree.json", **file_shas(tree_path)}},
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
     runs_root = tmp_path / "runs"
     cache_dir = tmp_path / "embed_cache"
     ledger_path = tmp_path / "ledger.jsonl"
@@ -184,6 +199,7 @@ def _setup_fixture_repo(tmp_path: Path) -> dict[str, Any]:
         "tree_sha": tree_sha,
         "golden_path": golden_path,
         "golden_manifest_path": tmp_path / golden_manifest_rel,
+        "tree_manifest_path": tree_manifest_path,
         "runs_root": runs_root,
         "cache_dir": cache_dir,
         "ledger_path": ledger_path,
@@ -718,6 +734,47 @@ def test_tree_sha_and_pdf_sha_mismatch_refused_before_item_1(tmp_path: Path):
     with pytest.raises(s11_driver.DriverValidationError, match="PDF SHA-256 mismatch"):
         s11_driver.run_dev(
             pdf_path=other_pdf,
+            tree_path=fix["tree_path"],
+            tree_sha=fix["tree_sha"],
+            runs_root=fix["runs_root"],
+            golden_path=fix["golden_path"],
+            golden_manifest_path=fix["golden_manifest_path"],
+            repo_root=fix["root"],
+            expected_pdf_sha256=fix["pdf_sha"],
+            allow_stub_for_test=True,
+            pi_runner=lambda *a, **k: called.append("pi") or {},
+        )
+    assert called == []
+
+
+def test_tree_lf_mismatch_vs_tree_freeze_manifest_refused_before_item_1(tmp_path: Path):
+    """S11b3 V2-05: raw --tree-sha matches, but tree_v1.json records another LF sha -> refused before item 1."""
+    fix = _setup_fixture_repo(tmp_path)
+    called: list[str] = []
+    doc = json.loads(fix["tree_manifest_path"].read_text(encoding="utf-8"))
+    doc["files"]["tree"]["sha256_lf"] = "0" * 64
+    fix["tree_manifest_path"].write_text(json.dumps(doc), encoding="utf-8")
+
+    with pytest.raises(s11_driver.DriverValidationError, match="Tree LF SHA-256 mismatch"):
+        s11_driver.run_dev(
+            pdf_path=fix["pdf_path"],
+            tree_path=fix["tree_path"],
+            tree_sha=fix["tree_sha"],
+            runs_root=fix["runs_root"],
+            golden_path=fix["golden_path"],
+            golden_manifest_path=fix["golden_manifest_path"],
+            repo_root=fix["root"],
+            expected_pdf_sha256=fix["pdf_sha"],
+            allow_stub_for_test=True,
+            pi_runner=lambda *a, **k: called.append("pi") or {},
+        )
+    assert called == []
+    assert not (fix["runs_root"] / "dev_r1").exists()
+
+    fix["tree_manifest_path"].unlink()
+    with pytest.raises(s11_driver.DriverValidationError, match="Tree-freeze manifest check failed"):
+        s11_driver.run_dev(
+            pdf_path=fix["pdf_path"],
             tree_path=fix["tree_path"],
             tree_sha=fix["tree_sha"],
             runs_root=fix["runs_root"],
