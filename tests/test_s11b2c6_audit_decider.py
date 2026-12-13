@@ -2,6 +2,7 @@
 
 from hashlib import sha256
 import json
+from pathlib import Path
 
 import pytest
 
@@ -92,6 +93,8 @@ def test_result_reports_variant_a_and_seven_decider_conditions():
     assert result["decider_fail_reason"] is None
     assert result["pre_merge_snapshot_count"] == result["pre_merge_call_count"] == 1
     assert result["pre_merge_file_sha256"] is None
+    assert result["pre_merge_file_sha256_lf"] is None
+    assert result["tree_file_sha256_raw"] is None and result["tree_file_sha256_lf"] is None
     assert result["decider_rule"] == (
         "A3: conditions 1-6 from variant B (final tree); condition 7 from the "
         "pre-merge snapshot; missing or ambiguous pre-merge snapshot = FAIL"
@@ -135,6 +138,12 @@ def test_cli_reports_decider_and_raw_snapshot_digest(cli_inputs, tmp_path, capsy
         assert output["leaf_limit_used"] == 10
         assert output["pre_merge_snapshot_count"] == output["pre_merge_call_count"] == 1
         assert output["pre_merge_file_sha256"] == sha256(raw).hexdigest()
+        # S11b3 V2-05: LF sha next to the raw one (raw has CRLF, so they differ); tree file raw + LF shas.
+        assert output["pre_merge_file_sha256_lf"] == sha256(raw.replace(b"\r\n", b"\n")).hexdigest()
+        assert output["pre_merge_file_sha256_lf"] != output["pre_merge_file_sha256"]
+        tree_raw = Path(args[2]).read_bytes()
+        assert output["tree_file_sha256_raw"] == sha256(tree_raw).hexdigest()
+        assert output["tree_file_sha256_lf"] == sha256(tree_raw.replace(b"\r\n", b"\n")).hexdigest()
     for key in ("decider_rule", "decider_conditions", "oversized_leaves"):
         assert summary[key] == saved[key]
 
@@ -151,6 +160,8 @@ def test_cli_omitted_snapshot_writes_missing_result(cli_inputs, capsys):
         assert output["pre_merge_snapshot_count"] is None
         assert output["pre_merge_call_count"] is None
         assert output["pre_merge_file_sha256"] is None
+        assert output["pre_merge_file_sha256_lf"] is None
+        assert output["tree_file_sha256_raw"] == sha256(Path(args[2]).read_bytes()).hexdigest()
         assert output["oversized_leaves"]["pre_merge"] is None
 
 

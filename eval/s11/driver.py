@@ -36,7 +36,7 @@ if str(ROOT / "pageindex") not in sys.path:
     sys.path.insert(0, str(ROOT / "pageindex"))
 
 from eval.s11.answer import EXPECTED_REFUSAL, RESULT_KEYS, run_pi_answer  # noqa: E402
-from eval.s11.freeze import FreezeError, check_manifest, validate_rel_path  # noqa: E402
+from eval.s11.freeze import FreezeError, check_manifest, normalise_lf, validate_rel_path  # noqa: E402
 from eval.s11.golden import (  # noqa: E402
     EXPECTED_DEV_IDS,
     EXPECTED_PDF_SHA256,
@@ -66,6 +66,7 @@ from eval.s11.ledger import (  # noqa: E402
     paid_lock,
     write_once_json,
 )
+from eval.s11.tree_freeze import TreeFreezeError, load_tree_freeze_sha_lf  # noqa: E402
 from eval.s11.whole_doc import build_wd_document_meta, extract_all_pages, run_wd  # noqa: E402
 from pi_client import (  # noqa: E402
     ModelVersionChangedError,
@@ -93,6 +94,7 @@ DEFAULT_EMBED_CACHE_DIR = Path("data") / "s11" / "embed_cache"
 DEFAULT_STOP_FILE = Path("data") / "runs" / "s11_STOP"
 DEFAULT_GOLDEN_PATH = Path("eval") / "s11" / "golden_v1.json"
 DEFAULT_GOLDEN_MANIFEST_PATH = Path("eval") / "s11" / "manifests" / "golden_v1.json"
+DEFAULT_TREE_FREEZE_MANIFEST_PATH = Path("eval") / "s11" / "manifests" / "tree_v1.json"
 
 FREEZE_MANIFESTS: tuple[str, ...] = (
     "eval/s11/manifests/prereg_v1.json",
@@ -553,7 +555,8 @@ def _load_and_validate_effort(
     return doc
 
 
-def _validate_tree_file(tree_abs: Path, expected_sha: str) -> tuple[str, dict[str, Any]]:
+def _validate_tree_file(tree_abs: Path, expected_sha: str, tree_manifest_abs: Path) -> tuple[str, dict[str, Any]]:
+    """Single tree check: raw sha == --tree-sha, and LF sha == sha256_lf in the tree-freeze manifest (V2-05)."""
     norm_expected = _normalize_sha256(expected_sha, "--tree-sha")
     if not tree_abs.is_file():
         raise FileNotFoundError(f"Tree file not found: {tree_abs}")
@@ -561,6 +564,15 @@ def _validate_tree_file(tree_abs: Path, expected_sha: str) -> tuple[str, dict[st
     if actual_sha != norm_expected:
         raise DriverValidationError(
             f"Tree SHA-256 mismatch for {tree_abs}: expected {norm_expected}, got {actual_sha}"
+        )
+    try:
+        frozen_lf = load_tree_freeze_sha_lf(tree_manifest_abs)
+    except TreeFreezeError as exc:
+        raise DriverValidationError(f"Tree-freeze manifest check failed: {exc}") from exc
+    actual_lf = hashlib.sha256(normalise_lf(tree_abs.read_bytes())).hexdigest()
+    if actual_lf != frozen_lf:
+        raise DriverValidationError(
+            f"Tree LF SHA-256 mismatch for {tree_abs}: tree-freeze manifest has {frozen_lf}, got {actual_lf}"
         )
     try:
         payload = json.loads(tree_abs.read_text(encoding="utf-8"))
@@ -659,6 +671,7 @@ def _execute_run(
     effort_file: Path | str | None = None,
     golden_path: Path | str = DEFAULT_GOLDEN_PATH,
     golden_manifest_path: Path | str = DEFAULT_GOLDEN_MANIFEST_PATH,
+    tree_manifest_path: Path | str = DEFAULT_TREE_FREEZE_MANIFEST_PATH,
     ledger_path: Path | str | None = None,
     usage_log_path: Path | str | None = None,
     lock_path: Path | str | None = None,
@@ -684,7 +697,8 @@ def _execute_run(
     if not pdf_abs.is_file():
         raise FileNotFoundError(f"PDF file not found: {pdf_abs}")
     tree_abs = _resolve_abs_path(tree_path, caller_cwd)
-    actual_tree_sha, tree_payload = _validate_tree_file(tree_abs, tree_sha)
+    tree_manifest_abs = _resolve_abs_path(tree_manifest_path, repo_root)
+    actual_tree_sha, tree_payload = _validate_tree_file(tree_abs, tree_sha, tree_manifest_abs)
 
     runs_root_abs = _resolve_abs_path(runs_root, caller_cwd)
     run_name = "dev_r1" if is_dev else f"main_r{run_num}"
@@ -1189,6 +1203,11 @@ def _add_common_cli_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--effort-file", default=None, help="Override path for dev_r1/effort.json")
     parser.add_argument("--golden", default=str(DEFAULT_GOLDEN_PATH), help="Golden JSON path")
     parser.add_argument("--golden-manifest", default=str(DEFAULT_GOLDEN_MANIFEST_PATH), help="Golden manifest JSON path")
+    parser.add_argument(
+        "--tree-manifest",
+        default=str(DEFAULT_TREE_FREEZE_MANIFEST_PATH),
+        help="Tree-freeze manifest (default: eval/s11/manifests/tree_v1.json); its sha256_lf must match --tree",
+    )
     parser.add_argument("--ledger", default=str(default_ledger), help="Cost ledger JSONL path")
     parser.add_argument("--usage-log", default=str(default_usage), help="Usage log JSONL path")
     parser.add_argument("--lock", default=str(default_lock), help="Paid lock file path")
@@ -1232,6 +1251,7 @@ def main(
         effort_file=args.effort_file,
         golden_path=args.golden,
         golden_manifest_path=args.golden_manifest,
+        tree_manifest_path=args.tree_manifest,
         ledger_path=args.ledger,
         usage_log_path=args.usage_log,
         lock_path=args.lock,
@@ -1274,6 +1294,7 @@ __all__ = [
     "DEFAULT_GOLDEN_PATH",
     "DEFAULT_RUNS_ROOT",
     "DEFAULT_STOP_FILE",
+    "DEFAULT_TREE_FREEZE_MANIFEST_PATH",
     "DriverValidationError",
     "EFFORT_SCHEMA",
     "FREEZE_MANIFESTS",

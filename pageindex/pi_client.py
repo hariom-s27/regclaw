@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import sys
@@ -29,6 +31,12 @@ except ImportError:  # pragma: no cover
     class _OpenAITimeoutError(Exception):  # type: ignore[no-redef]
         pass
 
+try:
+    from openai import APIConnectionError as _OpenAIConnectionError
+except ImportError:  # pragma: no cover
+    class _OpenAIConnectionError(Exception):  # type: ignore[no-redef]
+        pass
+
 if __package__ in (None, ""):
     _repo_root = str(Path(__file__).resolve().parents[1])
     if _repo_root not in sys.path:
@@ -49,6 +57,24 @@ log = logging.getLogger("pageindex.client")
 
 DEFAULT_MAX_ATTEMPTS = 3
 DEFAULT_BACKOFF_SCHEDULE: tuple[float, ...] = (2.0, 4.0, 8.0)
+
+# S11b3 V2-04a: tree-lane wrapper retry on HTTP 429 / 5xx (incl. 529) before PageIndex sees the error.
+TREE_RETRY_MAX_TRIES = 5
+TREE_RETRY_BACKOFF_S: tuple[float, ...] = (5.0, 10.0, 20.0, 40.0, 60.0)
+TREE_RETRY_AFTER_CAP_S = 60.0
+# S11b3 V2-03 / R-01: bounds of the tree-lane concurrency limit N (N-1 async slots + 1 sync slot).
+TREE_MAX_CONCURRENCY_MIN = 2
+TREE_MAX_CONCURRENCY_MAX = 64
+
+# S11b3 V2-04b: Anthropic rate-limit response headers -> usage-line fields.
+_RATELIMIT_HEADER_FIELDS: tuple[tuple[str, str], ...] = (
+    ("anthropic-ratelimit-requests-limit", "ratelimit_requests_limit"),
+    ("anthropic-ratelimit-requests-remaining", "ratelimit_requests_remaining"),
+    ("anthropic-ratelimit-input-tokens-limit", "ratelimit_input_tokens_limit"),
+    ("anthropic-ratelimit-input-tokens-remaining", "ratelimit_input_tokens_remaining"),
+    ("anthropic-ratelimit-output-tokens-limit", "ratelimit_output_tokens_limit"),
+    ("anthropic-ratelimit-output-tokens-remaining", "ratelimit_output_tokens_remaining"),
+)
 
 
 class ModelVersionChangedError(_OpenAIError, RuntimeError):
@@ -189,6 +215,214 @@ def _assert_ends_with_user(messages: Any) -> None:
         raise ValueError(f"Anthropic messages must end with role='user' (assistant prefill rejected), got {role!r}")
 
 
+# --------------------------------------------------------------------------- rate-limit headers (V2-04b)
+def _header_lookup(headers: Any, name: str) -> Any:
+    """Case-insensitive header value for `name` or LiteLLM's `llm_provider-<name>` copy; None when absent."""
+    if headers is None:
+        return None
+    try:
+        items = list(headers.items())
+    except (AttributeError, TypeError):
+        return None
+    wanted = (name, f"llm_provider-{name}")
+    for key, val in items:
+        if isinstance(key, bytes):
+            key = key.decode("latin-1")
+        if str(key).lower() in wanted:
+            return val
+    return None
+
+
+def _parse_header_int(val: Any) -> int | None:
+    if val is None:
+        return None
+    try:
+        return int(str(val).strip())
+    except (TypeError, ValueError):
+        return None
+
+
+def _parse_header_seconds(val: Any) -> float | None:
+    if val is None:
+        return None
+    try:
+        out = float(str(val).strip())
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(out) or out < 0:
+        return None
+    return out
+
+
+def retry_after_seconds(headers: Any) -> float | None:
+    """retry-after in seconds (numeric form only); else retry-after-ms / 1000; else None."""
+    secs = _parse_header_seconds(_header_lookup(headers, "retry-after"))
+    if secs is not None:
+        return secs
+    ms = _parse_header_seconds(_header_lookup(headers, "retry-after-ms"))
+    return None if ms is None else ms / 1000.0
+
+
+def ratelimit_fields(headers: Any) -> dict[str, Any]:
+    """Map response headers to the 7 optional rate-limit usage fields (None when absent or unparseable)."""
+    out: dict[str, Any] = {
+        field_name: _parse_header_int(_header_lookup(headers, header_name))
+        for header_name, field_name in _RATELIMIT_HEADER_FIELDS
+    }
+    out["retry_after_s"] = retry_after_seconds(headers)
+    return out
+
+
+def _headers_from_litellm_response(resp: Any) -> Any:
+    """LiteLLM success: Anthropic headers live in _hidden_params['additional_headers'] (llm_provider- prefix)."""
+    hidden = getattr(resp, "_hidden_params", None)
+    if isinstance(hidden, dict):
+        return hidden.get("additional_headers") or None
+    return None
+
+
+def _headers_from_exception(exc: BaseException) -> Any:
+    """Headers on an error: LiteLLM's litellm_response_headers, else response.headers, else .headers."""
+    hdrs = getattr(exc, "litellm_response_headers", None)
+    if hdrs:
+        return hdrs
+    resp = getattr(exc, "response", None)
+    hdrs = getattr(resp, "headers", None) if resp is not None else None
+    if hdrs:
+        return hdrs
+    hdrs = getattr(exc, "headers", None)
+    return hdrs if hdrs else None
+
+
+def tree_retry_wait_s(exc: BaseException, attempt: int, *, max_tries: int = TREE_RETRY_MAX_TRIES) -> float | None:
+    """V2-04a: seconds to wait before retrying a tree-lane try, or None (no retry).
+
+    Retried: HTTP 429 and any 5xx (529 included). Not retried: 400-404 and other 4xx, timeouts,
+    connection errors (LiteLLM's APIConnectionError carries status_code 500 but is not an HTTP reply),
+    errors without a status code (e.g. CapExceededError), and the last allowed try.
+    """
+    if attempt >= max_tries:
+        return None
+    if _is_timeout_exception(exc):
+        return None
+    if isinstance(exc, _OpenAIConnectionError) or _is_connection_exception(exc):
+        return None
+    code = _extract_status_code(exc)
+    if code is None or not (code == 429 or 500 <= code <= 599):
+        return None
+    after = retry_after_seconds(_headers_from_exception(exc))
+    if after is not None:
+        return min(TREE_RETRY_AFTER_CAP_S, after)
+    return TREE_RETRY_BACKOFF_S[min(attempt - 1, len(TREE_RETRY_BACKOFF_S) - 1)]
+
+
+# --------------------------------------------------------------------------- tree-lane concurrency limit (V2-03)
+def _resolve_waiter(fut: "asyncio.Future[None]") -> None:
+    if not fut.done():
+        fut.set_result(None)
+
+
+class TreeCallLimiter:
+    """Limit concurrent tree-lane calls across threads and across separate asyncio event loops.
+
+    R-01: N-1 slots for async calls plus 1 slot reserved for sync calls, so the total never exceeds N.
+    PageIndex runs its sync llm_completion on the event-loop thread; a sync call therefore never waits
+    for an async slot (that wait could never end while it blocks the loop), only for the sync slot.
+    State is guarded by a threading.Lock (not bound to any loop). Async waiters are (loop, future)
+    pairs woken with loop.call_soon_threadsafe; sync waiters wait on a threading.Condition.
+    """
+
+    def __init__(self, max_concurrency: int) -> None:
+        if (
+            isinstance(max_concurrency, bool)
+            or not isinstance(max_concurrency, int)
+            or not TREE_MAX_CONCURRENCY_MIN <= max_concurrency <= TREE_MAX_CONCURRENCY_MAX
+        ):
+            raise ValueError(
+                f"max_concurrency must be an integer in {TREE_MAX_CONCURRENCY_MIN}..{TREE_MAX_CONCURRENCY_MAX}, "
+                f"got {max_concurrency!r}"
+            )
+        self.max_concurrency = max_concurrency
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._async_free = max_concurrency - 1
+        self._sync_free = 1
+        self._waiters: deque[list[Any]] = deque()
+        self._in_use = 0
+        self._async_in_use = 0
+        self.peak_in_use = 0
+        self.peak_async_in_use = 0
+
+    @property
+    def in_use(self) -> int:
+        with self._lock:
+            return self._in_use
+
+    @property
+    def async_in_use(self) -> int:
+        with self._lock:
+            return self._async_in_use
+
+    def _take_unlocked(self, is_async: bool) -> None:
+        self._in_use += 1
+        self.peak_in_use = max(self.peak_in_use, self._in_use)
+        if is_async:
+            self._async_in_use += 1
+            self.peak_async_in_use = max(self.peak_async_in_use, self._async_in_use)
+
+    def acquire_sync(self) -> str:
+        with self._cond:
+            while self._sync_free == 0:
+                self._cond.wait()
+            self._sync_free -= 1
+            self._take_unlocked(False)
+        return "sync"
+
+    async def acquire_async(self) -> str:
+        loop = asyncio.get_running_loop()
+        with self._lock:
+            if self._async_free > 0 and not self._waiters:
+                self._async_free -= 1
+                self._take_unlocked(True)
+                return "async"
+            waiter: list[Any] = [loop, loop.create_future(), False]
+            self._waiters.append(waiter)
+        try:
+            await waiter[1]
+        except BaseException:
+            with self._lock:
+                granted = bool(waiter[2])
+                if not granted:
+                    try:
+                        self._waiters.remove(waiter)
+                    except ValueError:
+                        pass
+            if granted:
+                self.release("async")
+            raise
+        return "async"
+
+    def release(self, kind: str) -> None:
+        with self._cond:
+            if kind == "sync":
+                self._sync_free += 1
+                self._in_use -= 1
+                self._cond.notify_all()
+                return
+            while self._waiters:
+                waiter = self._waiters.popleft()
+                waiter[2] = True
+                try:
+                    waiter[0].call_soon_threadsafe(_resolve_waiter, waiter[1])
+                except RuntimeError:  # waiter's loop already closed
+                    waiter[2] = False
+                    continue
+                return  # slot handed straight to the waiter; counts unchanged
+            self._async_free += 1
+            self._in_use -= 1
+            self._async_in_use -= 1
+
+
 class _MessagesProxy:
     def __init__(self, parent: "AnthropicRetryClient") -> None:
         self._parent = parent
@@ -227,6 +461,20 @@ class AnthropicRetryClient:
         self._sleep = sleep_fn
         self.retries = 0
         self.messages = _MessagesProxy(self)
+
+    def _sdk_call(self, method: str, kwargs: dict[str, Any]) -> tuple[Any, Any]:
+        """Call messages.<method>; use with_raw_response when the SDK offers it (R-02) to read headers.
+
+        Returns (parsed response, response headers or None). Test fakes without with_raw_response keep
+        the plain call and log null rate-limit fields.
+        """
+        messages_api = self._sdk.messages
+        raw_api = getattr(messages_api, "with_raw_response", None)
+        raw_fn = getattr(raw_api, method, None) if raw_api is not None else None
+        if callable(raw_fn):
+            raw = raw_fn(**kwargs)
+            return raw.parse(), getattr(raw, "headers", None)
+        return getattr(messages_api, method)(**kwargs), None
 
     def _create_message(self, **kwargs: Any) -> Any:
         _assert_ends_with_user(kwargs.get("messages"))
@@ -282,7 +530,7 @@ class AnthropicRetryClient:
 
             t0 = time.perf_counter()
             try:
-                resp = self._sdk.messages.create(**kwargs)
+                resp, resp_headers = self._sdk_call("create", kwargs)
             except Exception as exc:
                 latency = time.perf_counter() - t0
                 status, status_code, is_timeout, retryable = _classify_anthropic_exception(exc)
@@ -306,6 +554,7 @@ class AnthropicRetryClient:
                     call_id=call_id,
                     effort=effort,
                     thinking_tokens=None,
+                    **ratelimit_fields(_headers_from_exception(exc)),
                 )
                 if retryable and attempt < self.max_attempts:
                     delay = self.backoff_schedule[min(attempt - 1, len(self.backoff_schedule) - 1)]
@@ -364,6 +613,7 @@ class AnthropicRetryClient:
                 call_id=call_id,
                 effort=effort,
                 thinking_tokens=thinking_toks,
+                **ratelimit_fields(resp_headers),
             )
             return resp
 
@@ -378,7 +628,7 @@ class AnthropicRetryClient:
         for attempt in range(1, self.max_attempts + 1):
             t0 = time.perf_counter()
             try:
-                resp = self._sdk.messages.count_tokens(**kwargs)
+                resp, resp_headers = self._sdk_call("count_tokens", kwargs)
             except Exception as exc:
                 latency = time.perf_counter() - t0
                 status, status_code, _is_timeout, retryable = _classify_anthropic_exception(exc)
@@ -397,6 +647,7 @@ class AnthropicRetryClient:
                     call_id=call_id,
                     effort=effort,
                     thinking_tokens=None,
+                    **ratelimit_fields(_headers_from_exception(exc)),
                 )
                 if retryable and attempt < self.max_attempts:
                     delay = self.backoff_schedule[min(attempt - 1, len(self.backoff_schedule) - 1)]
@@ -426,6 +677,7 @@ class AnthropicRetryClient:
                 call_id=call_id,
                 effort=effort,
                 thinking_tokens=None,
+                **ratelimit_fields(resp_headers),
             )
             return resp
 
@@ -445,6 +697,7 @@ class _PendingLiteLLMCall:
     started_perf: float
     reservation: Reservation | None
     billable: bool
+    attempt: int = 1
 
 
 @dataclass
@@ -462,6 +715,7 @@ class LiteLLMHookState:
     custom_logger_calls: int = 0
     fewer_logger_events: bool = False
     bypass_detected: bool = False
+    limiter: TreeCallLimiter | None = None
     _seen_logger_call_ids: set[str] = field(default_factory=set, repr=False)
 
     def __post_init__(self) -> None:
@@ -491,7 +745,15 @@ class LiteLLMHookState:
                     break
                 self._cond.wait(timeout=remaining)
 
-    def start_attempt(self, *, call_id: str, model: str, messages: Any, kwargs: dict[str, Any]) -> _PendingLiteLLMCall:
+    def start_attempt(
+        self,
+        *,
+        call_id: str,
+        model: str,
+        messages: Any,
+        kwargs: dict[str, Any],
+        attempt: int = 1,
+    ) -> _PendingLiteLLMCall:
         provider = _provider_for_litellm_model(model)
         norm = normalize_model_name(model)
         billable = self.ledger.is_billable(norm)
@@ -513,7 +775,7 @@ class LiteLLMHookState:
                     call_id=call_id,
                     lane=self.lane,
                     model=norm,
-                    attempt=1,
+                    attempt=attempt,
                     input_estimate=input_est,
                     max_tokens=max_tokens,
                     max_tokens_source=max_tokens_source,
@@ -526,7 +788,7 @@ class LiteLLMHookState:
                     lane=self.lane,
                     model_requested=model,
                     model_returned=None,
-                    attempt=1,
+                    attempt=attempt,
                     status="cap_refused",
                     status_code=None,
                     error_type=type(exc).__name__,
@@ -546,6 +808,7 @@ class LiteLLMHookState:
             started_perf=time.perf_counter(),
             reservation=reservation,
             billable=billable,
+            attempt=attempt,
         )
         with self._cond:
             self.wrapper_calls += 1
@@ -574,7 +837,7 @@ class LiteLLMHookState:
             lane=entry.lane,
             model_requested=entry.model_requested,
             model_returned=model_ret,
-            attempt=1,
+            attempt=entry.attempt,
             status="ok",
             status_code=200,
             error_type=None,
@@ -586,9 +849,16 @@ class LiteLLMHookState:
             latency_s=latency,
             timeout_s=entry.timeout_s,
             call_id=entry.call_id,
+            **ratelimit_fields(_headers_from_litellm_response(response_obj)),
         )
 
-    def handle_failure(self, entry: _PendingLiteLLMCall, exception: BaseException) -> None:
+    def handle_failure(
+        self,
+        entry: _PendingLiteLLMCall,
+        exception: BaseException,
+        *,
+        retry_wait_s: float | None = None,
+    ) -> None:
         latency = max(0.0, time.perf_counter() - entry.started_perf)
         is_timeout = _is_timeout_exception(exception)
         status = "timeout" if is_timeout else "error"
@@ -607,7 +877,7 @@ class LiteLLMHookState:
             lane=entry.lane,
             model_requested=entry.model_requested,
             model_returned=None,
-            attempt=1,
+            attempt=entry.attempt,
             status=status,
             status_code=status_code,
             error_type=error_type,
@@ -615,6 +885,8 @@ class LiteLLMHookState:
             latency_s=latency,
             timeout_s=entry.timeout_s,
             call_id=entry.call_id,
+            retry_wait_s=retry_wait_s,
+            **ratelimit_fields(_headers_from_exception(exception)),
         )
 
 
@@ -717,8 +989,21 @@ def litellm_usage_logger(
     lane: str = "tree",
     settle_timeout_s: float = 10.0,
     litellm_module: Any = None,
+    call_timeout_s: float | None = None,
+    max_concurrency: int | None = None,
+    max_tries: int = TREE_RETRY_MAX_TRIES,
+    sleep_fn: Callable[[float], Any] = time.sleep,
+    async_sleep_fn: Callable[[float], Any] = asyncio.sleep,
 ):
-    """Wrap litellm.completion / acompletion as primary accounting path with CustomLogger cross-check."""
+    """Wrap litellm.completion / acompletion as primary accounting path with CustomLogger cross-check.
+
+    S11b3: call_timeout_s (V2-02) is forced into every call when given; max_concurrency (V2-03) limits
+    concurrent calls with TreeCallLimiter; HTTP 429/5xx are retried up to max_tries tries (V2-04a), each
+    try reserved and settled separately, the last error re-raised unchanged. A slot is held only while a
+    try runs (not during the wait), and latency starts after the slot is acquired.
+    """
+    limiter = TreeCallLimiter(max_concurrency) if max_concurrency is not None else None
+    tries = max(1, int(max_tries))
     using_real_litellm = litellm_module is None
     if litellm_module is None:
         try:
@@ -739,41 +1024,81 @@ def litellm_usage_logger(
         usage_log=usage_log,
         tree_reserve_max_tokens=tree_reserve_max_tokens,
         lane=lane,
+        limiter=limiter,
     )
     logger_obj = _build_custom_logger(state, litellm_module)
     orig_completion = litellm_module.completion
     orig_acompletion = getattr(litellm_module, "acompletion", None)
     orig_callbacks = _attach_logger(litellm_module, logger_obj)
 
-    def _prepare(args: tuple[Any, ...], kwargs: dict[str, Any]) -> tuple[_PendingLiteLLMCall, dict[str, Any]]:
+    def _prepare(args: tuple[Any, ...], kwargs: dict[str, Any]) -> tuple[str, str, Any, dict[str, Any]]:
         call_kwargs = dict(kwargs)
-        call_id = str(call_kwargs.get("litellm_call_id") or f"ltm-{uuid.uuid4().hex[:12]}")
-        call_kwargs["litellm_call_id"] = call_id
+        base_id = str(call_kwargs.get("litellm_call_id") or f"ltm-{uuid.uuid4().hex[:12]}")
+        if call_timeout_s is not None:
+            call_kwargs["timeout"] = call_timeout_s
         model = str(args[0] if args else call_kwargs.get("model") or "")
         messages = args[1] if len(args) > 1 else call_kwargs.get("messages")
-        entry = state.start_attempt(call_id=call_id, model=model, messages=messages, kwargs=call_kwargs)
-        return entry, call_kwargs
+        return base_id, model, messages, call_kwargs
+
+    def _try_kwargs(base_id: str, attempt: int, call_kwargs: dict[str, Any]) -> dict[str, Any]:
+        # One LiteLLM call id per HTTP try, so the CustomLogger cross-check counts every try (R-07);
+        # usage/ledger rows keep base_id as call_id with attempt = try number.
+        kw = dict(call_kwargs)
+        kw["litellm_call_id"] = base_id if attempt == 1 else f"{base_id}-a{attempt}"
+        return kw
 
     def wrapped_completion(*args: Any, **kwargs: Any) -> Any:
-        entry, call_kwargs = _prepare(args, kwargs)
-        try:
-            resp = orig_completion(*args, **call_kwargs)
-        except Exception as exc:
-            state.handle_failure(entry, exc)
-            raise
-        state.handle_success(entry, resp)
-        return resp
+        base_id, model, messages, call_kwargs = _prepare(args, kwargs)
+        attempt = 1
+        while True:
+            kind = limiter.acquire_sync() if limiter is not None else None
+            wait: float | None = None
+            try:
+                kw = _try_kwargs(base_id, attempt, call_kwargs)
+                entry = state.start_attempt(call_id=base_id, model=model, messages=messages, kwargs=kw, attempt=attempt)
+                try:
+                    resp = orig_completion(*args, **kw)
+                except Exception as exc:
+                    wait = tree_retry_wait_s(exc, attempt, max_tries=tries)
+                    state.handle_failure(entry, exc, retry_wait_s=wait)
+                    if wait is None:
+                        raise
+                else:
+                    state.handle_success(entry, resp)
+                    return resp
+            finally:
+                if kind is not None:
+                    limiter.release(kind)
+            log.warning("tree call %s: HTTP retry %d/%d after %.1fs", base_id, attempt + 1, tries, wait)
+            sleep_fn(wait)
+            attempt += 1
 
     async def wrapped_acompletion(*args: Any, **kwargs: Any) -> Any:
         assert orig_acompletion is not None
-        entry, call_kwargs = _prepare(args, kwargs)
-        try:
-            resp = await orig_acompletion(*args, **call_kwargs)
-        except Exception as exc:
-            state.handle_failure(entry, exc)
-            raise
-        state.handle_success(entry, resp)
-        return resp
+        base_id, model, messages, call_kwargs = _prepare(args, kwargs)
+        attempt = 1
+        while True:
+            kind = await limiter.acquire_async() if limiter is not None else None
+            wait: float | None = None
+            try:
+                kw = _try_kwargs(base_id, attempt, call_kwargs)
+                entry = state.start_attempt(call_id=base_id, model=model, messages=messages, kwargs=kw, attempt=attempt)
+                try:
+                    resp = await orig_acompletion(*args, **kw)
+                except Exception as exc:
+                    wait = tree_retry_wait_s(exc, attempt, max_tries=tries)
+                    state.handle_failure(entry, exc, retry_wait_s=wait)
+                    if wait is None:
+                        raise
+                else:
+                    state.handle_success(entry, resp)
+                    return resp
+            finally:
+                if kind is not None:
+                    limiter.release(kind)
+            log.warning("tree call %s: HTTP retry %d/%d after %.1fs", base_id, attempt + 1, tries, wait)
+            await async_sleep_fn(wait)
+            attempt += 1
 
     litellm_module.completion = wrapped_completion
     if orig_acompletion is not None:

@@ -274,8 +274,19 @@ def test_nonstreaming_max_tokens_32000_with_explicit_timeout_600_allowed_by_real
 
 
 def test_usage_logger_19_fields_effort_and_thinking_tokens(mods, tmp_path):
-    assert len(USAGE_FIELDS) == 19
-    assert USAGE_FIELDS[-2:] == ("effort", "thinking_tokens")
+    # S11b3 V2-04b/V2-04a: 19 earlier fields + 8 optional rate-limit/retry fields = 27.
+    assert len(USAGE_FIELDS) == 27
+    assert USAGE_FIELDS[17:19] == ("effort", "thinking_tokens")
+    assert USAGE_FIELDS[19:] == (
+        "ratelimit_requests_limit",
+        "ratelimit_requests_remaining",
+        "ratelimit_input_tokens_limit",
+        "ratelimit_input_tokens_remaining",
+        "ratelimit_output_tokens_limit",
+        "ratelimit_output_tokens_remaining",
+        "retry_after_s",
+        "retry_wait_s",
+    )
 
     ledger = CostLedger(tmp_path / "ledger.jsonl")
     usage_log = UsageLogger(tmp_path / "usage.jsonl")
