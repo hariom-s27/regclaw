@@ -78,6 +78,13 @@ def env(monkeypatch, tmp_path):
     # download on the sync and async paths; monkeypatch restores None afterwards. The netguard is unchanged.
     litellm_main = importlib.import_module("litellm.main")
     monkeypatch.setattr(litellm_main, "_encoding_cache", _OfflineEncoding())
+    # W-02: LiteLLM's process-wide logging worker (litellm/litellm_core_utils/logging_worker.py:678; queue state at
+    # :74-79, created at :173/:178) is reset here and restored after each test, so a queue created by these real
+    # async calls does not leak into later tests (pi_client._flush_litellm_async_worker would then run there).
+    from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+
+    for attr in ("_queue", "_worker_task", "_sem", "_bound_loop"):
+        monkeypatch.setattr(GLOBAL_LOGGING_WORKER, attr, None)
     monkeypatch.syspath_prepend(str(ROOT / "pageindex"))
     client = importlib.import_module("pi_client")
     from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
