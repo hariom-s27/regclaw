@@ -18,7 +18,7 @@ from typing import Iterator, Optional
 
 import yaml
 from dotenv import load_dotenv
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 load_dotenv()
 ROOT = Path(__file__).resolve().parent
@@ -28,6 +28,15 @@ AGENT_TIMEOUT_S = 600.0
 VERIFIER_TIMEOUT_S = 180.0
 JUDGE_TIMEOUT_S = 180.0
 ANSWER_EFFORT_CHOICES = ("medium", "high")
+# S11G1-04: answer/verifier provider. "anthropic" = registered study (default); "azure_openai" = the
+# separate provisional (GPT) arm S11-G, generator and verifier both gpt-5-mini.
+ANSWER_PROVIDERS = ("anthropic", "azure_openai")
+VERIFIER_EFFORT_CHOICES = ("low", "medium")
+AZURE_ANSWER_MODEL = "gpt-5-mini"
+# S11G1-04: deployment -> returned model string fixed for the S11-G answer lanes (ModelVersionGuard).
+EXPECTED_AZURE_ANSWER_MODELS = {"gpt-5-mini": "gpt-5-mini-2025-08-07"}
+# S11G1-10: reasoning_effort for the tree lane; Azure route only, None = not sent.
+INDEX_REASONING_EFFORTS = ("low", "medium", "high")
 
 
 # --------------------------------------------------------------------------- settings
@@ -75,6 +84,9 @@ class Settings(BaseModel):
     agent_timeout_s: float = AGENT_TIMEOUT_S
     verifier_timeout_s: float = VERIFIER_TIMEOUT_S
     judge_timeout_s: float = JUDGE_TIMEOUT_S
+    # S11G1-04 / S11G1-10 (defaults keep the registered Anthropic study unchanged)
+    answer_provider: str = "anthropic"
+    index_reasoning_effort: Optional[str] = None
 
     @field_validator("answer_effort")
     @classmethod
@@ -86,9 +98,42 @@ class Settings(BaseModel):
     @field_validator("verifier_effort")
     @classmethod
     def _valid_verifier_effort(cls, v: str) -> str:
-        if v != "medium":
-            raise ValueError(f"verifier_effort is fixed to 'medium', got {v!r}")
+        # Which value is allowed depends on answer_provider (checked in _provider_rules).
+        if not isinstance(v, str) or v not in VERIFIER_EFFORT_CHOICES:
+            raise ValueError(f"verifier_effort must be one of {VERIFIER_EFFORT_CHOICES}, got {v!r}")
         return v
+
+    @field_validator("answer_provider")
+    @classmethod
+    def _valid_answer_provider(cls, v: str) -> str:
+        if not isinstance(v, str) or v not in ANSWER_PROVIDERS:
+            raise ValueError(f"answer_provider must be one of {ANSWER_PROVIDERS}, got {v!r}")
+        return v
+
+    @field_validator("index_reasoning_effort")
+    @classmethod
+    def _valid_index_reasoning_effort(cls, v: Optional[str]) -> Optional[str]:
+        if v is not None and v not in INDEX_REASONING_EFFORTS:
+            raise ValueError(f"index_reasoning_effort must be null or one of {INDEX_REASONING_EFFORTS}, got {v!r}")
+        return v
+
+    @model_validator(mode="after")
+    def _provider_rules(self) -> "Settings":
+        """S11G1-04: anthropic -> verifier_effort 'medium' (unchanged); azure_openai -> verifier_effort 'low'
+        and agent_model == verifier_model == 'gpt-5-mini'. Any other combination is refused."""
+        if self.answer_provider == "anthropic":
+            if self.verifier_effort != "medium":
+                raise ValueError(f"verifier_effort is fixed to 'medium' for answer_provider 'anthropic', "
+                                 f"got {self.verifier_effort!r}")
+        else:
+            if self.verifier_effort != "low":
+                raise ValueError(f"answer_provider 'azure_openai' requires verifier_effort 'low', "
+                                 f"got {self.verifier_effort!r}")
+            for name in ("agent_model", "verifier_model"):
+                if getattr(self, name) != AZURE_ANSWER_MODEL:
+                    raise ValueError(f"answer_provider 'azure_openai' requires {name} {AZURE_ANSWER_MODEL!r}, "
+                                     f"got {getattr(self, name)!r}")
+        return self
 
     @field_validator("store_dir", mode="before")
     @classmethod
@@ -137,7 +182,8 @@ PAGEINDEX_PIN_SHA = "50a71b686d0397df7cb193c33806eb035574b890"
 
 # R22 D2: LiteLLM and Ragas both detect reasoning models BY NAME, so an Azure deployment
 # must be named exactly like the model it serves. Anything else is refused at startup.
-KNOWN_AZURE_DEPLOYMENTS = ("gpt-5-mini", "gpt-4.1-mini", "o4-mini", "text-embedding-3-small")
+KNOWN_AZURE_DEPLOYMENTS = ("gpt-5-mini", "gpt-4.1-mini", "o4-mini", "text-embedding-3-small",
+                           "gpt-oss-120b")   # gpt-oss-120b: S11G1-13 judge probe
 ANTHROPIC_ROUTE, AZURE_ROUTE = "anthropic/", "openai/"
 
 
@@ -205,6 +251,9 @@ def index_backend(s: Settings) -> dict:
         raise ValueError("index_model and summary_model must use the same route "
                          f"(got {s.index_model!r} and {s.summary_model!r})")
     if routes == {"anthropic"}:
+        if s.index_reasoning_effort is not None:
+            raise ValueError("index_reasoning_effort is for the Azure route only (S11G1-10); set it to null "
+                             "on the anthropic/ route.")
         return {} if s.litellm_max_tokens is None else {"max_tokens": s.litellm_max_tokens}
     if s.litellm_max_tokens is not None:
         raise ValueError("Azure route: set litellm_max_tokens: null. R22 P4: no max_tokens cap on "
@@ -212,7 +261,19 @@ def index_backend(s: Settings) -> dict:
     check_deployment_names({"index_model": s.index_model[len(AZURE_ROUTE):],
                             "summary_model": s.summary_model[len(AZURE_ROUTE):]})
     endpoint, key = azure_credentials()
-    return {"api_base": azure_v1_base_url(endpoint), "api_key": key}
+    backend = {"api_base": azure_v1_base_url(endpoint), "api_key": key}
+    if s.index_reasoning_effort is not None:
+        backend["reasoning_effort"] = s.index_reasoning_effort
+    return backend
+
+
+def s11g_run_paths(root: Path | None = None) -> tuple[Path, Path]:
+    """S11G1-09: (ledger, usage log) of the provisional (GPT) arm S11-G, without touching disk.
+    The default root is the repo root (ROOT is the pageindex folder). The paid lock stays the shared
+    S11 one (eval.s11.ledger.default_s11_paths)."""
+    base = Path(root) if root is not None else ROOT.parent
+    run_dir = base / "data" / "runs" / "s11g"
+    return run_dir / "ledger.jsonl", run_dir / "usage.jsonl"
 
 
 def installed_pageindex_commit() -> str:

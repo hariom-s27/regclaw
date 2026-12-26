@@ -100,6 +100,7 @@ FREEZE_MANIFESTS: tuple[str, ...] = (
     "eval/s11/manifests/prereg_v1.json",
     "eval/s11/manifests/prereg_addendum_a1.json",
     "eval/s11/manifests/prereg_addendum_a2.json",
+    "eval/s11/manifests/prereg_addendum_a3.json",
     "eval/s11/manifests/golden_v1.json",
     "eval/s11/manifests/answer_rules_v1.json",
 )

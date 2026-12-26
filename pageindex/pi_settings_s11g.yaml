@@ -1,0 +1,13 @@
+# provisional (GPT) arm S11-G; other settings keep their defaults.
+answer_provider: azure_openai
+agent_model: gpt-5-mini
+verifier_model: gpt-5-mini
+answer_effort: medium
+verifier_effort: low
+index_mode: standard
+index_model: openai/gpt-5-mini
+summary_model: openai/gpt-5-mini
+index_reasoning_effort: medium
+litellm_max_tokens: null
+max_page_num_each_node: 10
+max_token_num_each_node: 1
