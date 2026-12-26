@@ -549,6 +549,8 @@ class AzureMessagesClient:
             self._set_rate_limits(headers)
             try:
                 completion = raw.parse()
+                if getattr(completion, "usage", None) is None:  # B2-R8: usage missing = usage unknown
+                    raise AzureReplyError("HTTP 200 reply without usage")
                 usage = usage_from_completion(completion)
                 model_ret = getattr(completion, "model", None)
                 model_ret = None if model_ret is None else str(model_ret)

@@ -222,6 +222,11 @@ def _run_tool(sess: Session, name: str, args: dict) -> tuple[str, bool]:
         return f"Unknown tool {name}", True
     except (ValueError, KeyError) as e:
         return f"Tool error: {e}", True
+    except TypeError as e:
+        # B2-R9: wrong argument types are a tool error on the S11-G Azure arm only; the Claude path is unchanged.
+        if sess.s.answer_provider != "azure_openai":
+            raise
+        return f"Tool error: {e}", True
 
 
 def _text_of(resp) -> str:

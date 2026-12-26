@@ -243,6 +243,25 @@ def test_ap8_pi_tool_loop_repair_and_second_check(tmp_path, monkeypatch, s11g): 
     assert ledger.open_reservation_ids() == []
 
 
+# --------------------------------------------------------------------------- B2-R9 tool argument types
+@pytest.mark.parametrize("name,args", [("fetch_pages", {"pages": 5}), ("get_tree_overview", {"max_depth": None})])
+def test_ap10_wrong_argument_type_is_a_tool_error_on_azure_arm(s11g, name, args):  # B2-R9
+    rec = NS(title="Vexmor Guide", version="2031", page_count=9, doc_description="", pdf_path="vexmor.pdf")
+    sess = pi_agent.Session(rec=rec, tree=TREE, nodes=pi_agent.node_map(TREE["structure"]), s=s11g)
+    text, is_error = pi_agent._run_tool(sess, name, args)
+    assert is_error is True and text.startswith("Tool error: ")
+    assert sess.fetched == {}
+
+
+@pytest.mark.parametrize("name,args", [("fetch_pages", {"pages": 5}), ("get_tree_overview", {"max_depth": None})])
+def test_ap11_wrong_argument_type_still_raises_on_default_path(name, args):  # B2-R9 option (b)
+    s = pi_common.Settings()
+    rec = NS(title="Vexmor Guide", version="2031", page_count=9, doc_description="", pdf_path="vexmor.pdf")
+    sess = pi_agent.Session(rec=rec, tree=TREE, nodes=pi_agent.node_map(TREE["structure"]), s=s)
+    with pytest.raises(TypeError):
+        pi_agent._run_tool(sess, name, args)
+
+
 # --------------------------------------------------------------------------- default settings
 class _ScriptedAnthropic:
     def __init__(self, *responses):

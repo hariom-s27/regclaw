@@ -608,6 +608,33 @@ def test_r14_http_200_with_invalid_json_keeps_reservation(tmp_path):  # B2-R3
     assert env.ledger.open_reservation_ids() == []
 
 
+def test_r15_http_200_without_usage_keeps_reservation(tmp_path):  # B2-R8
+    data = json.loads(ok("Vexmor reply.").content)
+    del data["usage"]
+    env = make(tmp_path, Server(httpx.Response(200, json=data)))
+    with pytest.raises(am.AzureReplyError, match="without usage"):
+        env.client.messages.create(**agent_kwargs())
+    assert len(env.server.requests) == 1 and env.sleeps == []
+    (st,) = settles(env)
+    assert st["retained"] is True and st["status"] == "error" and st["actual_usd"] == st["reserved_usd"]
+    (row,) = usage_rows(env)
+    assert (row["status"], row["status_code"], row["error_type"]) == ("error", 200, "AzureReplyError")
+    assert env.ledger.open_reservation_ids() == []
+
+
+def test_r16_cached_above_prompt_gives_input_zero_and_one_warning(tmp_path, caplog):  # B2-R10
+    caplog.set_level(logging.WARNING, logger="pageindex.azure_messages")
+    env = make(tmp_path, Server(ok("Vexmor reply.", prompt=100, completion=20, cached=150)))
+    u = env.client.messages.create(**agent_kwargs()).usage
+    assert (u.input_tokens, u.cache_read_input_tokens, u.output_tokens) == (0, 150, 20)
+    warns = [r for r in caplog.records if r.name == "pageindex.azure_messages" and r.levelno == logging.WARNING]
+    assert len(warns) == 1 and "clamped" in warns[0].getMessage()
+    (st,) = settles(env)
+    assert (st["input_tokens"], st["cache_read_input_tokens"], st["retained"]) == (0, 150, False)
+    # (150 x 0.025 + 20 x 2.00) / 1e6
+    assert Decimal(str(st["actual_usd"])) == Decimal("0.00004375")
+
+
 # =========================================================================== B2-R6 key secrecy
 def test_invented_key_never_in_logs_ledger_usage_or_errors(tmp_path, caplog):
     caplog.set_level(logging.DEBUG)
