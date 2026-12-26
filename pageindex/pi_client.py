@@ -821,6 +821,12 @@ class LiteLLMHookState:
         latency = max(0.0, time.perf_counter() - entry.started_perf)
         model_ret = getattr(response_obj, "model", None)
         inp, out, cr, cw = _usage_ints(getattr(response_obj, "usage", None))
+        if entry.provider == "azure_openai":
+            # S11G1-09: OpenAI prompt_tokens already include the cached tokens; bill them once (as cache read).
+            if cr > inp:
+                log.warning("tree call %s: cached tokens %d exceed prompt tokens %d; input set to 0",
+                            entry.call_id, cr, inp)
+            inp = max(0, inp - cr)
         cost_usd: float | None = None
         if entry.reservation is not None:
             st = self.ledger.settle(

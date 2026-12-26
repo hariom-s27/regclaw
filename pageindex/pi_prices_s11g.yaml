@@ -1,0 +1,31 @@
+# Provisional (GPT) arm S11-G pricing table (USD per 1M tokens).
+# Source: LiteLLM 1.106.0 price map, read 2026-12-25; not confirmed on Microsoft's price page. text-embedding-3-small costs USD 0.02 per 1M input tokens and is not billed against the cap.
+currency: USD
+per_tokens: 1000000
+cap_usd: 30.0
+
+models:
+  gpt-5-mini:
+    provider: azure_openai
+    bill_against_cap: true
+    input_per_1m: 0.25
+    output_per_1m: 2.00
+    cache_read_per_1m: 0.025
+
+  gpt-4.1-mini:
+    provider: azure_openai
+    bill_against_cap: true
+    input_per_1m: 0.40
+    output_per_1m: 1.60
+    cache_read_per_1m: 0.10
+
+  gpt-oss-120b:
+    provider: azure_openai
+    bill_against_cap: true
+    # no cached-input price: cached tokens are billed at the input price
+    input_per_1m: 0.15
+    output_per_1m: 0.60
+
+  text-embedding-3-small:
+    provider: azure_openai
+    bill_against_cap: false

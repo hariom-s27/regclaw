@@ -159,6 +159,7 @@ def _setup_fixture_repo(tmp_path: Path) -> dict[str, Any]:
         ("specs/S11_PREREGISTRATION.md", "eval/s11/manifests/prereg_v1.json", "prereg\n"),
         ("specs/S11_PREREG_ADDENDUM_A1.md", "eval/s11/manifests/prereg_addendum_a1.json", "a1\n"),
         ("specs/S11_PREREG_ADDENDUM_A2.md", "eval/s11/manifests/prereg_addendum_a2.json", "a2\n"),
+        ("specs/S11_PREREG_ADDENDUM_A3.md", "eval/s11/manifests/prereg_addendum_a3.json", "a3\n"),
         ("eval/s11/prompts/answer_rules_v1.txt", "eval/s11/manifests/answer_rules_v1.json", "rules\n"),
     ]
     for src_rel, man_rel, content in aux_specs:

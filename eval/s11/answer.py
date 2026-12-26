@@ -199,15 +199,22 @@ def answer_from_pages(
     s = s or load_settings()
     t0 = time.perf_counter()
     req = request_builder(question, pages, s=s)
-    agent_sdk = sdk_client if sdk_client is not None else anthropic.Anthropic(max_retries=0, timeout=s.agent_timeout_s)
-    agent_client = AnthropicRetryClient(
-        agent_sdk,
-        ledger=ledger,
-        usage_log=usage_log,
-        lane="answer",
-        timeout_s=s.agent_timeout_s,
-        default_max_tokens=s.agent_max_tokens,
-    )
+    if s.answer_provider == "azure_openai":  # S11G1-05: provisional (GPT) arm S11-G
+        from azure_messages import azure_answer_client
+        agent_client = azure_answer_client(
+            sdk_client, ledger=ledger, usage_log=usage_log, lane="answer",
+            timeout_s=s.agent_timeout_s, default_max_tokens=s.agent_max_tokens,
+        )
+    else:
+        agent_sdk = sdk_client if sdk_client is not None else anthropic.Anthropic(max_retries=0, timeout=s.agent_timeout_s)
+        agent_client = AnthropicRetryClient(
+            agent_sdk,
+            ledger=ledger,
+            usage_log=usage_log,
+            lane="answer",
+            timeout_s=s.agent_timeout_s,
+            default_max_tokens=s.agent_max_tokens,
+        )
 
     u_ans = _empty_usage()
     ans_models: list[str] = []
@@ -243,6 +250,13 @@ def answer_from_pages(
     history = list(req["messages"]) + [{"role": "assistant", "content": resp1.content}]
 
     def _verifier_factory() -> AnthropicRetryClient:
+        if s.answer_provider == "azure_openai":  # S11G1-05: provisional (GPT) arm S11-G
+            from azure_messages import azure_answer_client
+            return azure_answer_client(
+                verifier_sdk_client if verifier_sdk_client is not None else sdk_client,
+                ledger=ledger, usage_log=usage_log, lane="verifier",
+                timeout_s=s.verifier_timeout_s, default_max_tokens=s.verifier_max_tokens,
+            )
         v_sdk = (
             verifier_sdk_client
             if verifier_sdk_client is not None

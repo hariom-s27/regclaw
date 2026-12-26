@@ -222,6 +222,11 @@ def _run_tool(sess: Session, name: str, args: dict) -> tuple[str, bool]:
         return f"Unknown tool {name}", True
     except (ValueError, KeyError) as e:
         return f"Tool error: {e}", True
+    except TypeError as e:
+        # B2-R9: wrong argument types are a tool error on the S11-G Azure arm only; the Claude path is unchanged.
+        if sess.s.answer_provider != "azure_openai":
+            raise
+        return f"Tool error: {e}", True
 
 
 def _text_of(resp) -> str:
@@ -693,11 +698,21 @@ def answer_question(question: str, family: str, version: str | None = None,
     sess = Session(rec=rec, tree=tree, nodes=node_map(tree["structure"]), s=s)
     log.info("pageindex timeouts: agent_timeout_s=%.1f verifier_timeout_s=%.1f",
              s.agent_timeout_s, s.verifier_timeout_s)
-    agent_client = AnthropicRetryClient(
-        anthropic.Anthropic(max_retries=0, timeout=s.agent_timeout_s),
-        ledger=ledger, usage_log=usage_log, lane="agent",
-        timeout_s=s.agent_timeout_s, default_max_tokens=s.agent_max_tokens,
-    )
+    if s.answer_provider == "azure_openai":  # S11G1-05: provisional (GPT) arm S11-G
+        if __package__:
+            from .azure_messages import azure_answer_client
+        else:
+            from azure_messages import azure_answer_client
+        agent_client = azure_answer_client(
+            None, ledger=ledger, usage_log=usage_log, lane="agent",
+            timeout_s=s.agent_timeout_s, default_max_tokens=s.agent_max_tokens,
+        )
+    else:
+        agent_client = AnthropicRetryClient(
+            anthropic.Anthropic(max_retries=0, timeout=s.agent_timeout_s),
+            ledger=ledger, usage_log=usage_log, lane="agent",
+            timeout_s=s.agent_timeout_s, default_max_tokens=s.agent_max_tokens,
+        )
     u_agent = _empty_usage()
     u_ver = _empty_usage()
     verifier_models: list[str] = []
@@ -712,6 +727,15 @@ def answer_question(question: str, family: str, version: str | None = None,
                        status=_failure_status(sess.failure), check_status="check_skipped_failed")
 
     def _make_verifier_client() -> AnthropicRetryClient:
+        if s.answer_provider == "azure_openai":  # S11G1-05: provisional (GPT) arm S11-G
+            if __package__:
+                from .azure_messages import azure_answer_client
+            else:
+                from azure_messages import azure_answer_client
+            return azure_answer_client(
+                None, ledger=ledger, usage_log=usage_log, lane="verifier",
+                timeout_s=s.verifier_timeout_s, default_max_tokens=s.verifier_max_tokens,
+            )
         return AnthropicRetryClient(
             anthropic.Anthropic(max_retries=0, timeout=s.verifier_timeout_s),
             ledger=ledger, usage_log=usage_log, lane="verifier",
