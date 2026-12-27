@@ -38,3 +38,4 @@ unmeasured performance consequences. Current measurements are in [results](../re
 | [0028](0028-s8-prompt-v1-1-obligation-arm.md) | S8: pre-registered Text2Cypher prompt v1.1 (obligation-filter arm) | accepted | v1 headline; v1.1 + v1-noob pre-registered arms. |
 | [0029](0029-azure-route-part-ii-indexing-judge.md) | Opt-in Azure v1 route for Part II indexing and the Ragas judge | proposed | Azure opt-in for indexing + judge; Claude stays default. |
 | [0030](0030-azure-answer-path-gpt-arm.md) | Azure answer path for a separate provisional GPT arm (S11-G) | accepted (provisional) | Separate GPT arm; Claude stays default. |
+| [0031](0031-quote-check-outer-marks.md) | Quote check accepts outer quotation marks; check rounds are saved | accepted | Outer marks cleaned; "..." stays rejected; checks saved. |
