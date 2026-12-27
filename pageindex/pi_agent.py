@@ -428,6 +428,49 @@ def _append_reason(existing: str, note: str) -> str:
     return f"{existing} | {note}" if existing else note
 
 
+# S11G4-02/-03/-05 (NEW a): the quote rule for a "supported" claim with cited pages and non-blank evidence.
+# One shared rule for every arm and system (S11G4-08). _norm itself is unchanged.
+QUOTE_PREFIX_CHARS = 80   # S11G4-06: only the first 80 characters are compared, in both tests
+QUOTE_FOUND = "found"
+QUOTE_MISSING = "missing"
+QUOTE_NOT_FOUND = "not_found"
+# Fold (second test only): these single characters become one plain character; nothing else changes.
+_QUOTE_FOLD = str.maketrans({
+    "\u201c": '"', "\u201d": '"', "\u201e": '"', "\u201f": '"', "\u00ab": '"', "\u00bb": '"',
+    "\u2018": "'", "\u2019": "'", "\u201a": "'", "\u201b": "'",
+    "\u2010": "-", "\u2011": "-", "\u2012": "-", "\u2013": "-", "\u2014": "-", "\u2212": "-",
+})
+_QUOTE_CLEAN_START = "\"' "
+_QUOTE_CLEAN_END = "\"' ,"
+
+
+def _fold_quote_text(t: str) -> str:
+    return _norm(t).translate(_QUOTE_FOLD)
+
+
+def _clean_folded_quote(q: str) -> str:
+    """Remove straight double/single marks and spaces from the start; the same and commas from the end."""
+    return q.lstrip(_QUOTE_CLEAN_START).rstrip(_QUOTE_CLEAN_END)
+
+
+def quote_check(evidence: str, cited_text: str) -> str:
+    """QUOTE_FOUND, QUOTE_MISSING or QUOTE_NOT_FOUND for one evidence quote.
+
+    cited_text is the cited pages' texts joined with one space, as verify_with_usage joins them.
+    1. exact test (unchanged): _norm(quote)[:80] in _norm(cited_text) -> found;
+    2. fold both sides, clean the quote; no letter and no digit left -> missing;
+    3. cleaned test: cleaned[:80] in the folded cited text -> found, else not found.
+    Quotes joined with "..." get no special treatment (S11G4-04)."""
+    if _norm(evidence)[:QUOTE_PREFIX_CHARS] in _norm(cited_text):
+        return QUOTE_FOUND
+    cleaned = _clean_folded_quote(_fold_quote_text(evidence))
+    if not any(ch.isalnum() for ch in cleaned):
+        return QUOTE_MISSING
+    if cleaned[:QUOTE_PREFIX_CHARS] in _fold_quote_text(cited_text):
+        return QUOTE_FOUND
+    return QUOTE_NOT_FOUND
+
+
 class _VerifierStopError(Exception):
     """Internal exception raised when Haiku verifier stops with max_tokens, model_context_window_exceeded, or refusal."""
 
@@ -501,8 +544,11 @@ def verify_with_usage(client: anthropic.Anthropic, s: Settings, answer: str,
                 v["verdict"] = "partially_supported"
                 v["reason"] = _append_reason(v.get("reason", ""), "missing verbatim evidence quote")
             else:
-                cited_text = _norm(" ".join(fetched[p] for p in c["pages"]))
-                if _norm(ev_text)[:80] not in cited_text:
+                found = quote_check(ev_text, " ".join(fetched[p] for p in c["pages"]))
+                if found == QUOTE_MISSING:
+                    v["verdict"] = "partially_supported"
+                    v["reason"] = _append_reason(v.get("reason", ""), "missing verbatim evidence quote")
+                elif found != QUOTE_FOUND:
                     v["verdict"] = "partially_supported"
                     v["reason"] = _append_reason(v.get("reason", ""), "evidence quote not found verbatim on cited pages")
         out.append({**c, **v})
