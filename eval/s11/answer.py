@@ -51,6 +51,7 @@ RESULT_KEYS = (
     "effort",
     "usage",
     "latency_s",
+    "checks",   # S11G4-07: every check round that ran; saved record only
 )
 
 USAGE_SUBKEYS = ("input", "output", "cache_read", "cache_write", "thinking_tokens")
@@ -97,6 +98,7 @@ def _make_record(
     effort: str,
     usage: dict[str, dict[str, Any]],
     latency_s: float,
+    checks: list[dict[str, Any]],
 ) -> dict[str, Any]:
     return {
         "system": system,
@@ -115,6 +117,7 @@ def _make_record(
         "effort": effort,
         "usage": usage,
         "latency_s": round(float(latency_s), 4),
+        "checks": list(checks),
     }
 
 
@@ -243,6 +246,7 @@ def answer_from_pages(
             effort=s.answer_effort,
             usage=_pack_s11_usage(u_ans, _empty_usage()),
             latency_s=time.perf_counter() - t0,
+            checks=[],   # no check ran: the first answer failed
         )
         _save_record(record, out_dir, question_id)
         return record
@@ -307,6 +311,7 @@ def answer_from_pages(
         effort=s.answer_effort,
         usage=_pack_s11_usage(u_ans, vr["ver_usage"]),
         latency_s=time.perf_counter() - t0,
+        checks=vr["checks"],
     )
     _save_record(record, out_dir, question_id)
     return record
@@ -410,6 +415,7 @@ def run_pi_answer(
         effort=raw.get("effort", s.answer_effort),
         usage=_pack_s11_usage(raw["usage"]["agent"], raw["usage"]["verifier"]),
         latency_s=raw["latency_s"],
+        checks=raw["checks"],
     )
     _save_record(record, out_dir, question_id)
     return record

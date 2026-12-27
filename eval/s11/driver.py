@@ -359,6 +359,7 @@ def _make_infra_twice_record(
             "total": {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "thinking_tokens": None},
         },
         "latency_s": 0.0,
+        "checks": [],   # S11G4-07: no check ran
     }
 
 

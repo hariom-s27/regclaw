@@ -8,6 +8,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import logging
 import re
@@ -564,6 +565,26 @@ def verify(client: anthropic.Anthropic, s: Settings, answer: str,
 FAIL = {"unsupported", "partially_supported", "needs_citation"}
 
 
+def _check_round(round_no: int, status: str, verdicts: list[dict] | None) -> dict[str, Any]:
+    """S11G4-07 (NEW b): one saved check round, taken after the code rules ran. Only six named fields, each a fresh
+    deep copy; claim_id is the claim's own id (D3); pages are kept as they are ([] if missing); a missing (or null)
+    evidence or reason is saved as "". Never raises on odd values.
+    Known, not fixed (D3): verify_with_usage merges {**claim, **checker entry}, so a checker key "id", "text" or
+    "pages" (possible on the non-strict Anthropic path) replaces the claim's own value here as everywhere else."""
+    claims = []
+    for v in verdicts or []:
+        pages = v.get("pages")
+        claims.append({
+            "claim_id": copy.deepcopy(v.get("id")),
+            "text": copy.deepcopy(v.get("text")),
+            "pages": copy.deepcopy(pages) if pages is not None else [],
+            "verdict": copy.deepcopy(v.get("verdict")),
+            "evidence": "" if v.get("evidence") is None else copy.deepcopy(v.get("evidence")),
+            "reason": "" if v.get("reason") is None else copy.deepcopy(v.get("reason")),
+        })
+    return {"round": round_no, "status": status, "claims": claims}
+
+
 def verify_and_repair(
     verifier_client: Any,
     s: Settings,
@@ -580,6 +601,7 @@ def verify_and_repair(
     repaired = False
     dropped_sentences: list[str] = []
     verdicts: list[dict] = []
+    checks: list[dict[str, Any]] = []   # S11G4-07: one entry per check round that ran, in order
     u_ver = _empty_usage()
     verifier_models: list[str] = []
     terminal_stop_reason = initial_stop_reason
@@ -601,10 +623,12 @@ def verify_and_repair(
             _add_usage(u_ver, exc.usage)
             if exc.model_returned:
                 verifier_models.append(exc.model_returned)
+            checks.append(_check_round(len(checks) + 1, exc.status, None))
             return None, exc.status, exc.stop_reason
         _add_usage(u_ver, v_use)
         if v_model:
             verifier_models.append(v_model)
+        checks.append(_check_round(len(checks) + 1, "ok", v_list))
         return v_list, None, None
 
     if refusal_detected(answer):
@@ -621,6 +645,7 @@ def verify_and_repair(
             "ver_usage": u_ver,
             "verifier_models": verifier_models,
             "verifier_retries": 0,
+            "checks": checks,
         }
 
     verdicts_1, stop_status, stop_reason = _run_check(answer)
@@ -638,6 +663,7 @@ def verify_and_repair(
             "ver_usage": u_ver,
             "verifier_models": verifier_models,
             "verifier_retries": _verifier_retries(),
+            "checks": checks,
         }
     assert verdicts_1 is not None
     verdicts = verdicts_1
@@ -671,6 +697,7 @@ def verify_and_repair(
                 "ver_usage": u_ver,
                 "verifier_models": verifier_models,
                 "verifier_retries": _verifier_retries(),
+                "checks": checks,
             }
         answer = answer2
         if refusal_detected(answer):
@@ -687,6 +714,7 @@ def verify_and_repair(
                 "ver_usage": u_ver,
                 "verifier_models": verifier_models,
                 "verifier_retries": _verifier_retries(),
+                "checks": checks,
             }
         verdicts_2, stop_status2, stop_reason2 = _run_check(answer)
         if stop_status2 is not None:
@@ -703,6 +731,7 @@ def verify_and_repair(
                 "ver_usage": u_ver,
                 "verifier_models": verifier_models,
                 "verifier_retries": _verifier_retries(),
+                "checks": checks,
             }
         assert verdicts_2 is not None
         verdicts = verdicts_2
@@ -728,6 +757,7 @@ def verify_and_repair(
         "ver_usage": u_ver,
         "verifier_models": verifier_models,
         "verifier_retries": _verifier_retries(),
+        "checks": checks,
     }
 
 
@@ -770,7 +800,8 @@ def answer_question(question: str, family: str, version: str | None = None,
     if sess.failure:
         return _failed(question, rec, sess, _pack_usage(u_agent, u_ver, agent_turns), t0,
                        repaired=False, answer_pre_repair="", verifier_models=verifier_models,
-                       status=_failure_status(sess.failure), check_status="check_skipped_failed")
+                       status=_failure_status(sess.failure), check_status="check_skipped_failed",
+                       checks=[])
 
     def _make_verifier_client() -> AnthropicRetryClient:
         if s.answer_provider == "azure_openai":  # S11G1-05: provisional (GPT) arm S11-G
@@ -816,6 +847,7 @@ def answer_question(question: str, family: str, version: str | None = None,
             repaired=vr["repaired"], answer_pre_repair=vr["answer_pre_repair"],
             verifier_models=verifier_models, status=vr["status"],
             check_status=vr["check_status"], stop_reason=vr["stop_reason"],
+            checks=vr["checks"],
         )
 
     verdicts = vr["verdicts"]
@@ -843,13 +875,14 @@ def answer_question(question: str, family: str, version: str | None = None,
         "retries": sess.retries, "latency_s": round(time.perf_counter() - t0, 4),
         # keep page texts for Ragas (R7): retrieved_contexts
         "contexts": [sess.fetched[p] for p in sorted(sess.fetched)],
+        "checks": vr["checks"],   # S11G4-07: every check round that ran (saved record only)
     }
 
 
 def _failed(question: str, rec, sess: Session, usage: dict, t0: float, repaired: bool,
             answer_pre_repair: str = "", verifier_models: list[str] | None = None,
             *, status: str | None = None, check_status: str = "check_skipped_failed",
-            stop_reason: str | None = None) -> dict:
+            stop_reason: str | None = None, checks: list[dict[str, Any]]) -> dict:
     """A navigator or verifier stop failure is a SYSTEM OUTCOME (R7): no answer, nothing cited;
     the evaluation keeps the item and scores it as a miss (eval_pageindex.py)."""
     eff_status = status if status is not None else _failure_status(sess.failure or "unknown")
@@ -870,7 +903,13 @@ def _failed(question: str, rec, sess: Session, usage: dict, t0: float, repaired:
         "timeouts": {"agent_timeout_s": sess.s.agent_timeout_s, "verifier_timeout_s": sess.s.verifier_timeout_s},
         "retries": sess.retries, "latency_s": round(time.perf_counter() - t0, 4),
         "contexts": [sess.fetched[p] for p in sorted(sess.fetched)],
+        "checks": list(checks),   # S11G4-07: [] if navigation failed; kept rounds on a verifier stop
     }
+
+
+def cli_json_view(r: dict) -> dict:
+    """D2: the --json print leaves out page texts ("contexts") and the saved checker results ("checks")."""
+    return {k: v for k, v in r.items() if k not in ("contexts", "checks")}
 
 
 if __name__ == "__main__":
@@ -895,7 +934,7 @@ if __name__ == "__main__":
         usage_log=UsageLogger(Path(a.usage_log)),
     )
     if a.json:
-        print(json.dumps({k: v for k, v in r.items() if k != "contexts"}, indent=2, default=str))
+        print(json.dumps(cli_json_view(r), indent=2, default=str))
     else:
         print(r["answer"] or f"[{r['status']}] no answer")
         print(f"\n[{r['doc_id']}] status={r['status']} fetched={r['fetched_pages']} cited={r['cited_pages']} "
