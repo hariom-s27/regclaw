@@ -315,7 +315,7 @@ def test_max_tokens_and_model_refusal_fail_immediately_without_retry(mods, monke
     assert "model_refusal" in statuses
 
 
-def test_shared_check_repair_drop_thinking_sum_and_exact_16_key_write_once_record(mods, tmp_path):
+def test_shared_check_repair_drop_thinking_sum_and_exact_17_key_write_once_record(mods, tmp_path):
     s = mods.common.Settings()
     ledger = CostLedger(tmp_path / "ledger.jsonl")
     usage_log = UsageLogger(tmp_path / "usage.jsonl")
@@ -366,6 +366,7 @@ def test_shared_check_repair_drop_thinking_sum_and_exact_16_key_write_once_recor
         "effort",
         "usage",
         "latency_s",
+        "checks",
     )
     assert tuple(rec.keys()) == expected_keys
     assert set(rec["usage"].keys()) == {"answer", "verifier", "total"}
