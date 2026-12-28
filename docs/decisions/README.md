@@ -39,3 +39,4 @@ unmeasured performance consequences. Current measurements are in [results](../re
 | [0029](0029-azure-route-part-ii-indexing-judge.md) | Opt-in Azure v1 route for Part II indexing and the Ragas judge | proposed | Azure opt-in for indexing + judge; Claude stays default. |
 | [0030](0030-azure-answer-path-gpt-arm.md) | Azure answer path for a separate provisional GPT arm (S11-G) | accepted (provisional) | Separate GPT arm; Claude stays default. |
 | [0031](0031-quote-check-outer-marks.md) | Quote check accepts outer quotation marks; check rounds are saved | accepted | Outer marks cleaned; "..." stays rejected; checks saved. |
+| [0032](0032-azure-answer-path-retries.md) | Azure answer-path retries, connect budget, and direct cause in usage log | accepted | 8 HTTP tries, 10 never-opened tries (USD 0), 3 post-open tries, direct cause logged. |
