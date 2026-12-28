@@ -727,12 +727,12 @@ def test_d18c_short_target_moves_and_known_page_follows(tmp_path):
 
 # --------------------------------------------------------------------------- failures and stopping (S11G3-11)
 def test_d19_500_uses_up_retries_item_failed_next_runs(tmp_path):
-    r = run(tmp_path, Server(*script({"a_r1_dev-01": [err(500) for _ in range(5)]})))
+    r = run(tmp_path, Server(*script({"a_r1_dev-01": [err(500) for _ in range(8)]})))
     it = r.items["a_r1_dev-01"]
     assert (it["status"], it["error_class"], it["http_status_codes"], it["outcome"]) == (
-        "error", "InternalServerError", [500] * 5, "failed")
+        "error", "InternalServerError", [500] * 8, "failed")
     assert len(it["error_message"]) <= 300 and FAKE_KEY not in it["error_message"]
-    assert r.sleeps == [5.0, 10.0, 20.0, 40.0]
+    assert r.sleeps == [5.0, 10.0, 20.0, 40.0, 60.0, 60.0, 60.0]
     assert all(i["status"] == "ok" for i in r.doc["items"][1:])
     cell = {c["cell"]: c for c in r.doc["summary"]}["dev-01"]
     assert (cell["n"], cell["no_result"], cell["outcomes"]) == (2, 1, {"failed": 1, "clean": 2})

@@ -505,17 +505,17 @@ def test_r1_to_r5_status_retry_waits(tmp_path, first, wait, after):
     assert env.client.retries == 1 and env.client.stats["retries"] == 1
 
 
-def test_r6_five_failed_tries_then_raise(tmp_path):
-    env = make(tmp_path, Server(*[err(503) for _ in range(5)]))
+def test_r6_eight_failed_tries_then_raise(tmp_path):
+    env = make(tmp_path, Server(*[err(503) for _ in range(8)]))
     with pytest.raises(openai.InternalServerError):
         env.client.messages.create(**agent_kwargs())
-    assert env.sleeps == [5.0, 10.0, 20.0, 40.0]
-    assert len(env.server.requests) == 5 and len(reserves(env)) == 5
-    assert [s["actual_usd"] for s in settles(env)] == [0.0] * 5
+    assert env.sleeps == [5.0, 10.0, 20.0, 40.0, 60.0, 60.0, 60.0]
+    assert len(env.server.requests) == 8 and len(reserves(env)) == 8
+    assert [s["actual_usd"] for s in settles(env)] == [0.0] * 8
     rs = usage_rows(env)
-    assert [r["status_code"] for r in rs] == [503] * 5
-    assert [r["retry_wait_s"] for r in rs] == [5.0, 10.0, 20.0, 40.0, None]
-    assert env.client.retries == 4
+    assert [r["status_code"] for r in rs] == [503] * 8
+    assert [r["retry_wait_s"] for r in rs] == [5.0, 10.0, 20.0, 40.0, 60.0, 60.0, 60.0, None]
+    assert env.client.retries == 7
 
 
 def test_r7_four_5xx_then_success(tmp_path):
@@ -543,15 +543,15 @@ def test_r9_timeout_then_success(tmp_path):
     assert env.sleeps == [2.0]
 
 
-def test_r10_connect_errors_settle_zero_three_tries(tmp_path):
-    env = make(tmp_path, Server(*[raises(httpx.ConnectError) for _ in range(3)]))
+def test_r10_connect_errors_settle_zero_ten_tries(tmp_path):
+    env = make(tmp_path, Server(*[raises(httpx.ConnectError) for _ in range(10)]))
     with pytest.raises(openai.APIConnectionError) as info:
         env.client.messages.create(**agent_kwargs())
     assert not isinstance(info.value, openai.APITimeoutError)
-    assert env.sleeps == [2.0, 4.0]
+    assert env.sleeps == [5.0, 10.0, 20.0, 40.0, 60.0, 60.0, 60.0, 60.0, 60.0]
     for s in settles(env):
         assert s["retained"] is False and s["actual_usd"] == 0.0
-    assert [(r["status"], r["status_code"]) for r in usage_rows(env)] == [("error", None)] * 3
+    assert [(r["status"], r["status_code"]) for r in usage_rows(env)] == [("error", None)] * 10
 
 
 def test_r10b_read_error_keeps_reservation_then_success(tmp_path):
@@ -643,8 +643,8 @@ def test_invented_key_never_in_logs_ledger_usage_or_errors(tmp_path, caplog):
     texts: list[str] = []
     cases = [
         [err(401)],
-        [err(429) for _ in range(5)],
-        [raises(httpx.ConnectError) for _ in range(3)],
+        [err(429) for _ in range(8)],
+        [raises(httpx.ConnectError) for _ in range(10)],
     ]
     servers = []
     for i, outcomes in enumerate(cases):
