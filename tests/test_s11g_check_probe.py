@@ -298,12 +298,12 @@ def test_t10_loaded_settings_unchanged_after_run(tmp_path, monkeypatch):
 # --------------------------------------------------------------------------- failures
 def test_t11_500_uses_up_retries_item_error_next_runs(tmp_path):
     rest = [r for spec in P1[1:] for r in p1_ok(spec)] + p2_replies()
-    r = run(tmp_path, Server(*[err(500) for _ in range(5)], *rest))
+    r = run(tmp_path, Server(*[err(500) for _ in range(8)], *rest))
     it = r.items["p1_r1_wd_item_1"]
-    assert (it["status"], it["error_class"], it["http_status_codes"]) == ("error", "InternalServerError", [500] * 5)
+    assert (it["status"], it["error_class"], it["http_status_codes"]) == ("error", "InternalServerError", [500] * 8)
     assert it["answer_1"] is None and it["returned_models"] == []
     assert len(it["error_message"]) <= 300 and FAKE_KEY not in it["error_message"]
-    assert r.sleeps == [5.0, 10.0, 20.0, 40.0]
+    assert r.sleeps == [5.0, 10.0, 20.0, 40.0, 60.0, 60.0, 60.0]
     assert r.items["p1_r1_wd_item_2"]["status"] == "ok"
     assert all(i["status"] == "ok" for i in r.doc["items"][1:])
     assert r.doc["ended_early"]["reason"] is None and r.code == 1

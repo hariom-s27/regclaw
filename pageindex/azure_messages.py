@@ -35,10 +35,14 @@ from eval.s11.ledger import CapExceededError, count_chars_in_payload, estimate_i
 log = logging.getLogger("pageindex.azure_messages")
 
 PROVIDER = "azure_openai"
-# S11G1-08: HTTP 408, 429 and 5xx -> up to 5 tries; timeouts and connection errors -> up to 3 tries.
-STATUS_MAX_TRIES = 5
-STATUS_BACKOFF_S: tuple[float, ...] = (5.0, 10.0, 20.0, 40.0)
+# S11G5-02/-03/-04: HTTP 408/429/5xx -> up to 8 tries; connection never opened -> up to 10 tries;
+# any other timeout or connection error -> up to 3 tries.
+STATUS_MAX_TRIES = 8
+STATUS_BACKOFF_S: tuple[float, ...] = (5.0, 10.0, 20.0, 40.0, 60.0, 60.0, 60.0)
+RETRY_AFTER_MIN_S = 1.0
 RETRY_AFTER_CAP_S = TREE_RETRY_AFTER_CAP_S
+CONNECT_MAX_TRIES = 10
+CONNECT_BACKOFF_S: tuple[float, ...] = (5.0, 10.0, 20.0, 40.0, 60.0, 60.0, 60.0, 60.0, 60.0)
 TRANSPORT_MAX_TRIES = 3
 TRANSPORT_BACKOFF_S: tuple[float, ...] = (2.0, 4.0)
 # S11G1-05: the only response headers kept (in last_rate_limits; never in the usage log).
@@ -472,6 +476,7 @@ class AzureMessagesClient:
         common = {"model_req": model_req, "timeout": timeout, "call_id": call_id, "effort": effort}
 
         status_fails = 0
+        connect_fails = 0
         transport_fails = 0
         attempt = 0
         while True:
@@ -510,7 +515,11 @@ class AzureMessagesClient:
                     status_fails += 1
                     if status_fails < STATUS_MAX_TRIES:
                         after = retry_after_seconds(headers)
-                        wait = min(RETRY_AFTER_CAP_S, after) if after is not None else STATUS_BACKOFF_S[status_fails - 1]
+                        wait = (
+                            max(RETRY_AFTER_MIN_S, min(RETRY_AFTER_CAP_S, after))
+                            if after is not None
+                            else STATUS_BACKOFF_S[status_fails - 1]
+                        )
                 st = self.ledger.settle(rid, status="error")
                 self._row(**common, attempt=attempt, status="error", status_code=code,
                           error_type=type(exc).__name__, cost=st.actual_usd, latency=latency,
@@ -523,14 +532,21 @@ class AzureMessagesClient:
                 latency = time.perf_counter() - t0
                 self._set_rate_limits(None)
                 is_timeout = isinstance(exc, openai.APITimeoutError)
-                # B2-R4: settle 0 only when the connection never opened; anything else may still be billed.
-                retained = is_timeout or not isinstance(exc.__cause__, httpx.ConnectError)
+                cause = exc.__cause__
+                # S11G5-03/-04/-05: settle 0 and use the connect budget only when the direct cause shows
+                # the connection never opened (never deeper in the chain, never __context__).
+                never_opened = isinstance(cause, (httpx.ConnectError, httpx.ConnectTimeout))
                 status = "timeout" if is_timeout else "error"
-                transport_fails += 1
-                wait = TRANSPORT_BACKOFF_S[transport_fails - 1] if transport_fails < TRANSPORT_MAX_TRIES else None
-                st = self.ledger.settle(rid, status=status, timeout_retained=retained)
+                if never_opened:
+                    connect_fails += 1
+                    wait = CONNECT_BACKOFF_S[connect_fails - 1] if connect_fails < CONNECT_MAX_TRIES else None
+                else:
+                    transport_fails += 1
+                    wait = TRANSPORT_BACKOFF_S[transport_fails - 1] if transport_fails < TRANSPORT_MAX_TRIES else None
+                error_type = f"{type(exc).__name__}:{type(cause).__name__}" if cause is not None else type(exc).__name__
+                st = self.ledger.settle(rid, status=status, timeout_retained=not never_opened)
                 self._row(**common, attempt=attempt, status=status, status_code=None,
-                          error_type=type(exc).__name__, cost=st.actual_usd, latency=latency, retry_wait_s=wait)
+                          error_type=error_type, cost=st.actual_usd, latency=latency, retry_wait_s=wait)
                 if wait is None:
                     raise
                 self._wait(wait, exc, attempt)
