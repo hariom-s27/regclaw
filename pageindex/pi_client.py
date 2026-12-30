@@ -1366,15 +1366,23 @@ class GuardedAsyncTransport(httpx.AsyncBaseTransport):
             judging_fields = {}
             if self._judging_usage:
                 total_tokens = None
+                reasoning_tokens = None
                 try:
                     inp, out, cr, cw = _usage_ints(usage if isinstance(usage, dict) else None)
                     if isinstance(usage, dict) and isinstance(usage.get("prompt_tokens"), int):
                         total_tokens = usage.get("total_tokens")
                         if type(total_tokens) is not int:
                             total_tokens = inp + out
+                    if isinstance(usage, dict):
+                        details = usage.get("completion_tokens_details")
+                        if isinstance(details, dict):
+                            rt = details.get("reasoning_tokens")
+                            if type(rt) is int:
+                                reasoning_tokens = rt
                 except (TypeError, ValueError, OverflowError):
                     inp = out = cr = cw = 0
                 judging_fields["total_tokens"] = total_tokens
+                judging_fields["reasoning_tokens"] = reasoning_tokens
             else:
                 inp, out, cr, cw = _usage_ints(usage)
             try:

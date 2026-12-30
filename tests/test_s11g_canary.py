@@ -169,10 +169,16 @@ def test_k4_refuses_when_folder_exists(tmp_path, monkeypatch):
 
 
 def test_k5_judge_probe_refusals(tmp_path, monkeypatch):
-    args = ["--judge-probe", "--root", str(tmp_path / "probe"), "--lock", str(tmp_path / "paid.lock")]
-    assert sc.main(["--real", *args]) == 2            # REGCLAW_STUB set (fixture)
+    base = ["--root", str(tmp_path / "probe"), "--lock", str(tmp_path / "paid.lock")]
+    args = ["--judge-probe", "--probe-judge", "gpt-oss-120b", *base]
+    assert sc.main(["--real", *args]) == 2                          # REGCLAW_STUB set (fixture)
     monkeypatch.delenv("REGCLAW_STUB", raising=False)
-    assert sc.main(args) == 2                          # --real missing
+    assert sc.main(args) == 2                                       # --real missing
+    assert sc.main(["--real", "--judge-probe", *base]) == 2         # --probe-judge missing
+    assert sc.main(["--real", "--probe-judge", "gpt-oss-120b", *base]) == 2   # --judge-probe missing
+    with pytest.raises(SystemExit) as bad_choice:
+        sc.main(["--real", "--judge-probe", "--probe-judge", "bogus", *base])
+    assert bad_choice.value.code == 2
     assert not (tmp_path / "probe").exists()
 
 
@@ -466,15 +472,19 @@ def _judging_factory(server):
 
 
 def _probe_replies():
-    statement = "The Vexmor plinth is polished with dravel wax."
+    k1_stmt = "The Vexmor plinth is polished with dravel wax."
+    k2_stmt = "The gate of the Quindle yard was painted green by Orrin Tasp in one afternoon."
     return [
-        ok(json.dumps({"statements": [statement]}), model=PROBE_MODEL, prompt=300, completion=40),
-        ok(json.dumps({"statements": [{"statement": statement, "reason": "invented", "verdict": 1}]}),
+        ok(json.dumps({"statements": [k1_stmt]}), model=PROBE_MODEL, prompt=300, completion=40),
+        ok(json.dumps({"statements": [{"statement": k1_stmt, "reason": "invented", "verdict": 1}]}),
+           model=PROBE_MODEL, prompt=300, completion=40),
+        ok(json.dumps({"statements": [k2_stmt]}), model=PROBE_MODEL, prompt=300, completion=40),
+        ok(json.dumps({"statements": [{"statement": k2_stmt, "reason": "invented", "verdict": 0}]}),
            model=PROBE_MODEL, prompt=300, completion=40),
     ]
 
 
-def _run_probe(tmp_path, monkeypatch, server):
+def _run_probe(tmp_path, monkeypatch, server, *, probe_judge="gpt-oss-120b"):
     pytest.importorskip("ragas")
     pytest.importorskip("instructor")
 
@@ -482,33 +492,45 @@ def _run_probe(tmp_path, monkeypatch, server):
         raise AssertionError("the judge probe must not use the cost ledger")
 
     monkeypatch.setattr(sc, "CostLedger", no_ledger)
-    return sc.run_judge_probe(real=False, root=tmp_path / "probe", lock_path=tmp_path / "paid.lock",
-                              judging_client_factory=_judging_factory(server), now_fn=lambda: FIXED_NOW,
-                              allow_stub_for_test=True)
+    return sc.run_judge_probe(real=False, probe_judge=probe_judge, root=tmp_path / "probe",
+                              lock_path=tmp_path / "paid.lock", judging_client_factory=_judging_factory(server),
+                              now_fn=lambda: FIXED_NOW, allow_stub_for_test=True)
 
 
 def test_j1_judge_probe_happy_path(tmp_path, monkeypatch):
     server = Server(*_probe_replies())
     code, doc, folder = _run_probe(tmp_path, monkeypatch, server)
     assert code == 0 and doc["exit_code"] == 0
-    assert doc["http_status_codes"] == [200, 200] and doc["returned_models"] == [PROBE_MODEL]
-    assert doc["score_finite"] is True and doc["error_class"] is None
-    assert doc["tokens"] == {"prompt": 600, "completion": 80, "total": 680}
-    assert doc["cost_usd"] == "0.000138"   # (600 x 0.15 + 80 x 0.60) / 1e6
-    assert not {"score", "value", "score_value"} & set(doc)
+    assert doc["schema"] == "s11g-judge-probe-v2"
+    assert doc["probe_judge"] == "gpt-oss-120b" and doc["instructor_mode"] == "MD_JSON"
+    assert doc["http_status_codes"] == [200, 200, 200, 200] and doc["returned_models"] == [PROBE_MODEL]
+    k1, k2 = doc["rows"]
+    assert (k1["id"], k1["score"], k1["score_finite"], k1["pass"], k1["error_class"]) == ("K1", 1.0, True, True, None)
+    assert (k2["id"], k2["score"], k2["score_finite"], k2["pass"], k2["error_class"]) == ("K2", 0.0, True, True, None)
+    assert doc["tokens"] == {"prompt": 1200, "completion": 160, "total": 1360}
+    assert doc["cost_usd"] == "0.000276"   # (1200 x 0.15 + 160 x 0.60) / 1e6
     assert json.loads((folder / "judge_probe.json").read_text(encoding="utf-8")) == doc
     assert (folder / "usage.jsonl").exists()
     (line,) = sc.probe_summary_lines(doc)
-    assert "score_finite=yes" in line and "score=" not in line and FAKE_KEY not in line
+    parts = line.split()
+    keys = {p.split("=", 1)[0] for p in parts if "=" in p}
+    assert "score" not in keys and "value" not in keys
+    k1_idx, k2_idx = parts.index("K1"), parts.index("K2")
+    assert parts[k1_idx:k1_idx + 3] == ["K1", "pass=yes", "score_finite=yes"]
+    assert parts[k2_idx:k2_idx + 3] == ["K2", "pass=yes", "score_finite=yes"]
+    assert "K1 pass=yes score_finite=yes" in line and "K2 pass=yes score_finite=yes" in line
+    assert "1.0" not in line and "score=" not in line and FAKE_KEY not in line
 
 
 def test_j2_judge_probe_400_rejected_parameter(tmp_path, monkeypatch):
-    server = Server(err(400, code="unsupported_parameter"))
+    server = Server(err(400, code="unsupported_parameter"), err(400, code="unsupported_parameter"))
     code, doc, folder = _run_probe(tmp_path, monkeypatch, server)
-    assert code == 1 and doc["http_status_codes"] == [400] and len(server.requests) == 1
-    assert doc["score_finite"] is False
-    assert doc["error_class"] == "BadRequestError" and doc["metric_error_type"] is not None
-    assert doc["error_message"] is not None and len(doc["error_message"]) <= 300
+    assert code == 1 and doc["http_status_codes"] == [400, 400] and len(server.requests) == 2
+    for row in doc["rows"]:
+        assert row["score_finite"] is False and row["pass"] is False
+        assert row["error_class"] == "BadRequestError" and row["metric_error_type"] is not None
+        assert row["error_message"] is not None and len(row["error_message"]) <= 300
+        assert row["failed_attempts"] == []
     assert FAKE_KEY not in json.dumps(doc)
 
 
@@ -519,4 +541,5 @@ def test_j3_judge_probe_parameters_sent(tmp_path, monkeypatch):
                                        "temperature": 0.01, "top_p": 0.1}
     for body in server.bodies:
         assert body["model"] == "gpt-oss-120b"
+        assert "response_format" not in body
         assert (body["max_tokens"], body["temperature"], body["top_p"]) == (8192, 0.01, 0.1)

@@ -27,7 +27,7 @@ os.environ["RAGAS_DO_NOT_TRACK"] = "true"
 
 from ragas.embeddings.base import BaseRagasEmbedding, embedding_factory  # noqa: E402
 from ragas.llms import llm_factory  # noqa: E402
-from ragas.llms.base import InstructorBaseRagasLLM, InstructorModelArgs  # noqa: E402
+from ragas.llms.base import InstructorBaseRagasLLM, InstructorLLM, InstructorModelArgs  # noqa: E402
 from ragas.metrics.collections import AnswerCorrectness, AnswerRelevancy, Faithfulness  # noqa: E402
 
 import eval.eval_pageindex as eval_pageindex  # noqa: E402
@@ -35,6 +35,7 @@ from eval.s11.ledger import PaidLockHeld, WriteOnceError, now_utc_iso, write_onc
 from eval.s11.metrics import CITE_BRACKET_RE, METRICS_RULES_VERSION  # noqa: E402
 from pi_agent import refusal_detected  # noqa: E402
 from instructor.core import InstructorRetryException  # noqa: E402
+import instructor  # noqa: E402
 from openai import APIConnectionError  # noqa: E402
 from pi_client import (  # noqa: E402
     ModelVersionChangedError,
@@ -57,6 +58,14 @@ RAGAS_METRICS = ("faithfulness", "answer_relevancy", "answer_correctness")
 WD_FAITHFULNESS_LABEL = "not like-for-like (whole document as context)"
 JUDGED_SYSTEMS = ("PI", "HY", "WD")
 EMBEDDING_DEPLOYMENT = "text-embedding-3-small"
+JUDGE_INSTRUCTOR_MODES: dict[str, str] = {
+    "gpt-oss-120b": "MD_JSON",
+}
+
+
+def instructor_mode_for(deployment: str) -> str:
+    """Return the Instructor mode name for a judge deployment ('MD_JSON' or 'JSON')."""
+    return JUDGE_INSTRUCTOR_MODES.get(deployment, "JSON")
 
 
 @dataclass(frozen=True)
@@ -471,7 +480,20 @@ def build_s11_ragas_metrics(
                 usage_log=usage_log,
                 guard=guard,
             )
-        llm = llm_factory(judge, client=client, cache=None, **eval_pageindex.judge_kwargs(judge))
+        judge_kw = eval_pageindex.judge_kwargs(judge)
+        mode_name = JUDGE_INSTRUCTOR_MODES.get(judge)
+        if mode_name is not None:
+            patched = instructor.from_openai(client, mode=getattr(instructor.Mode, mode_name))
+            llm = InstructorLLM(
+                client=patched,
+                model=judge,
+                provider="openai",
+                model_args=InstructorModelArgs(),
+                cache=None,
+                **judge_kw,
+            )
+        else:
+            llm = llm_factory(judge, client=client, cache=None, **judge_kw)
     else:
         llm = llm_override
 
@@ -822,6 +844,7 @@ class _JudgingUsageLog:
         input_tokens: int = 0,
         output_tokens: int = 0,
         total_tokens: int | None = None,
+        reasoning_tokens: int | None = None,
         **_extra: Any,
     ) -> None:
         self.sink.append({
@@ -830,6 +853,7 @@ class _JudgingUsageLog:
             "prompt_tokens": input_tokens if total_tokens is not None else None,
             "completion_tokens": output_tokens if total_tokens is not None else None,
             "total_tokens": total_tokens,
+            "reasoning_tokens": reasoning_tokens if type(reasoning_tokens) is int else None,
             "status": status,
             "status_code": status_code,
             "error_type": error_type,
@@ -1022,6 +1046,7 @@ async def _judge_attempt(
             "id": judge_config.judge_id,
             "deployment": judge_config.deployment,
             "embedding_deployment": EMBEDDING_DEPLOYMENT,
+            "instructor_mode": instructor_mode_for(judge_config.deployment),
             **judge_parameters,
         },
         "repeat": repeat,
