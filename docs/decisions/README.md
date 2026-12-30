@@ -40,3 +40,4 @@ unmeasured performance consequences. Current measurements are in [results](../re
 | [0030](0030-azure-answer-path-gpt-arm.md) | Azure answer path for a separate provisional GPT arm (S11-G) | accepted (provisional) | Separate GPT arm; Claude stays default. |
 | [0031](0031-quote-check-outer-marks.md) | Quote check accepts outer quotation marks; check rounds are saved | accepted | Outer marks cleaned; "..." stays rejected; checks saved. |
 | [0032](0032-azure-answer-path-retries.md) | Azure answer-path retries, connect budget, and direct cause in usage log | accepted | 8 HTTP tries, 10 never-opened tries (USD 0), 3 post-open tries, direct cause logged. |
+| [0033](0033-gpt-oss-judge-reply-format.md) | MD_JSON reply format for gpt-oss-120b and judge probe v2 | accepted | MD_JSON for gpt-oss-120b only; other judges unchanged; K1/K2 probe v2 and reasoning_tokens logged. |

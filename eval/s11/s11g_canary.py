@@ -30,10 +30,12 @@ Exit codes (main canary):
   2  refused: REGCLAW_STUB set or --real missing
   3  refused: paid lock held, or the output folder already exists
 
-Judge probe (data/runs/s11g/judge_probe/): one Ragas faithfulness score on invented text with deployment
-gpt-oss-120b through ragas_inputs._make_judging_client and build_s11_ragas_metrics (unchanged). Exit 0 only if
-every HTTP status is 200 and the score is finite. Cost is computed from the recorded tokens and the S11-G price
-table; it is not written to the ledger. The score value is never printed or written.
+Judge probe (data/runs/s11g/judge_probe/): two known-answer Ragas faithfulness rows (K1 supported, K2 unsupported)
+on invented text with --probe-judge (gpt-oss-120b or gpt-4.1-mini) through ragas_inputs._make_judging_client and
+build_s11_ragas_metrics. Exit 0 only if every HTTP status is 200, both scores are finite floats, every returned
+model name contains the deployment name, every call uses < 8192 completion tokens, K1 >= 0.8 and K2 <= 0.2.
+Cost is computed from the recorded tokens and the S11-G price table; it is not written to the ledger. Score
+values are written to judge_probe.json (invented text) and never printed.
 """
 from __future__ import annotations
 
@@ -92,7 +94,7 @@ from pi_common import (  # noqa: E402
 )
 
 CANARY_SCHEMA = "s11g-canary-v1"
-PROBE_SCHEMA = "s11g-judge-probe-v1"
+PROBE_SCHEMA = "s11g-judge-probe-v2"
 LABEL = "provisional (GPT)"
 DEFAULT_CANARY_ROOT = ROOT / "data" / "runs" / "s11g" / "canary"
 DEFAULT_PROBE_ROOT = ROOT / "data" / "runs" / "s11g" / "judge_probe"
@@ -105,6 +107,10 @@ CAP_CEILING_USD = Decimal("30.0")
 RUN_STOP_USD = Decimal("2.0")
 EXPECTED_MODEL = EXPECTED_AZURE_ANSWER_MODELS[AZURE_ANSWER_MODEL]
 PROBE_JUDGE = "gpt-oss-120b"
+PROBE_JUDGES = ("gpt-oss-120b", "gpt-4.1-mini")
+PROBE_PASS_K1_MIN = 0.8
+PROBE_PASS_K2_MAX = 0.2
+PROBE_MAX_COMPLETION_TOKENS = 8192
 ITEM_NAMES = ("tree_call", "pi_item", "wd_item_1", "wd_item_2")
 ANSWER_ITEMS = ("pi_item", "wd_item_1", "wd_item_2")
 
@@ -162,6 +168,12 @@ WD_ITEMS = (
 PROBE_QUESTION = "What is the Vexmor plinth polished with?"
 PROBE_ANSWER = "The Vexmor plinth is polished with dravel wax."
 PROBE_CONTEXT = "The Vexmor plinth in the Quindle yard is polished with dravel wax every ninth morning."
+PROBE_K2_QUESTION = "Who painted the gate of the Quindle yard?"
+PROBE_K2_ANSWER = "The gate of the Quindle yard was painted green by Orrin Tasp in one afternoon."
+PROBE_ROWS = (
+    ("K1", PROBE_QUESTION, PROBE_ANSWER, [PROBE_CONTEXT]),
+    ("K2", PROBE_K2_QUESTION, PROBE_K2_ANSWER, [PROBE_CONTEXT]),
+)
 
 
 class CanaryRefused(RuntimeError):
@@ -173,13 +185,18 @@ class CanarySafetyError(RuntimeError):
 
 
 # ----------------------------------------------------------------------------- small helpers
-def scrub(text: str, secrets: tuple[str, ...]) -> str:
-    """Replace every secret value, then cut to ERROR_MESSAGE_MAX_CHARS."""
+def _scrub_full(text: str, secrets: tuple[str, ...]) -> str:
+    """Replace every secret value without truncating."""
     out = str(text)
     for secret in secrets:
         if secret:
             out = out.replace(secret, REDACTED)
-    return out[:ERROR_MESSAGE_MAX_CHARS]
+    return out
+
+
+def scrub(text: str, secrets: tuple[str, ...]) -> str:
+    """Replace every secret value, then cut to ERROR_MESSAGE_MAX_CHARS."""
+    return _scrub_full(text, secrets)[:ERROR_MESSAGE_MAX_CHARS]
 
 
 def _secrets() -> tuple[str, ...]:
@@ -761,12 +778,106 @@ def _probe_error(exc: BaseException | None) -> BaseException | None:
     return exc
 
 
-def probe_judge_parameters(ragas_inputs: Any) -> dict[str, Any]:
+def _reasoning_field_chars(message: Any, secrets: tuple[str, ...]) -> dict[str, int] | None:
+    """Character lengths of any string reasoning field on the message (text itself is never saved)."""
+    if message is None:
+        return None
+    found: dict[str, int] = {}
+    sources: list[dict[str, Any]] = []
+    extra = getattr(message, "model_extra", None)
+    if isinstance(extra, dict):
+        sources.append(extra)
+    if hasattr(message, "__dict__"):
+        sources.append({k: v for k, v in vars(message).items() if not str(k).startswith("_")})
+    for src in sources:
+        for key, val in src.items():
+            if "reasoning" in str(key).lower() and isinstance(val, str):
+                found[_scrub_full(str(key), secrets)] = len(val)
+    return found or None
+
+
+def _completion_attempt_fields(completion: Any, secrets: tuple[str, ...]) -> dict[str, Any]:
+    choices = getattr(completion, "choices", None) or []
+    first = choices[0] if choices else None
+    message = getattr(first, "message", None) if first is not None else None
+    content = getattr(message, "content", None) if message is not None else None
+    finish = getattr(first, "finish_reason", None) if first is not None else None
+    return {
+        "reply_text": _scrub_full(content, secrets) if isinstance(content, str) else None,
+        "finish_reason": _scrub_full(finish, secrets) if isinstance(finish, str) else None,
+        "reasoning_field_chars": _reasoning_field_chars(message, secrets),
+    }
+
+
+def _attach_usage_tokens(attempts: list[dict[str, Any]], usage_rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Fill per-try completion_tokens and reasoning_tokens from the last len(attempts) HTTP 200 usage rows."""
+    if not attempts:
+        return attempts
+    ok_rows = [r for r in usage_rows if isinstance(r, dict) and r.get("status_code") == 200]
+    if len(ok_rows) < len(attempts):
+        for att in attempts:
+            att["completion_tokens"] = None
+            att["reasoning_tokens"] = None
+        return attempts
+    for att, urow in zip(attempts, ok_rows[-len(attempts):]):
+        ct = urow.get("completion_tokens")
+        rt = urow.get("reasoning_tokens")
+        att["completion_tokens"] = ct if type(ct) is int else None
+        att["reasoning_tokens"] = rt if type(rt) is int else None
+    return attempts
+
+
+def _extract_failed_attempts(
+    exc: BaseException | None,
+    secrets: tuple[str, ...],
+    usage_rows: list[dict[str, Any]] = (),
+) -> list[dict[str, Any]]:
+    """Per-try diagnostic fields from InstructorRetryException or IncompleteOutputException (probe only)."""
+    if exc is None:
+        return []
+    try:
+        from instructor.core import IncompleteOutputException, InstructorRetryException
+    except ImportError:
+        return []
+    out: list[dict[str, Any]] = []
+    retry_exc = _find_in_chain(exc, InstructorRetryException)
+    if retry_exc is not None:
+        attempts = getattr(retry_exc, "failed_attempts", None) or ()
+        if attempts:
+            for att in attempts:
+                att_exc = getattr(att, "exception", None)
+                out.append({
+                    "try": int(getattr(att, "attempt_number", len(out) + 1)),
+                    "error_class": type(att_exc).__name__ if att_exc is not None else type(retry_exc).__name__,
+                    **_completion_attempt_fields(getattr(att, "completion", None), secrets),
+                })
+        else:
+            last_comp = getattr(retry_exc, "last_completion", None)
+            if last_comp is not None:
+                out.append({
+                    "try": int(getattr(retry_exc, "n_attempts", 1) or 1),
+                    "error_class": type(retry_exc).__name__,
+                    **_completion_attempt_fields(last_comp, secrets),
+                })
+    else:
+        inc_exc = _find_in_chain(exc, IncompleteOutputException)
+        if inc_exc is not None:
+            last_comp = getattr(inc_exc, "last_completion", None)
+            if last_comp is not None:
+                out.append({
+                    "try": 1,
+                    "error_class": type(inc_exc).__name__,
+                    **_completion_attempt_fields(last_comp, secrets),
+                })
+    return _attach_usage_tokens(out, list(usage_rows))
+
+
+def probe_judge_parameters(ragas_inputs: Any, deployment: str = PROBE_JUDGE) -> dict[str, Any]:
     """What the judging path sends for the probe deployment (same rule as ragas_inputs.py:1009-1015)."""
     from ragas.llms.base import InstructorModelArgs
 
-    params = {"deployment": PROBE_JUDGE, **ragas_inputs.eval_pageindex.judge_kwargs(PROBE_JUDGE)}
-    if is_reasoning_model(PROBE_JUDGE):
+    params = {"deployment": deployment, **ragas_inputs.eval_pageindex.judge_kwargs(deployment)}
+    if is_reasoning_model(deployment):
         params["max_completion_tokens"] = params.pop("max_tokens")
         params["temperature"] = 1.0
     else:
@@ -775,37 +886,93 @@ def probe_judge_parameters(ragas_inputs: Any) -> dict[str, Any]:
     return params
 
 
-async def _probe_once(factory: Callable[..., Any], usage: Any, guard: ModelVersionGuard,
-                      ragas_inputs: Any) -> tuple[dict[str, Any] | None, BaseException | None, BaseException | None]:
-    keeper: _ExceptionKeeper | None = None
-    result: dict[str, Any] | None = None
-    error: BaseException | None = None
-    row = {"user_input": PROBE_QUESTION, "response": PROBE_ANSWER, "retrieved_contexts": [PROBE_CONTEXT]}
+async def _probe_rows(
+    factory: Callable[..., Any],
+    usage: Any,
+    guard: ModelVersionGuard,
+    ragas_inputs: Any,
+    probe_judge: str,
+) -> list[dict[str, Any]]:
+    outcomes: list[dict[str, Any]] = []
     try:
         async with factory(usage, guard) as client:
             metrics_map, _ = ragas_inputs.build_s11_ragas_metrics(
-                PROBE_JUDGE, embedding_model=ragas_inputs.EMBEDDING_DEPLOYMENT, client=client,
+                probe_judge, embedding_model=ragas_inputs.EMBEDDING_DEPLOYMENT, client=client,
             )
             metric_obj, kw_fn = metrics_map["faithfulness"]
-            keeper = _ExceptionKeeper(metric_obj)
-            result, _infra = await ragas_inputs._run_one_metric(keeper, kw_fn(row))
-    except Exception as exc:  # recorded
-        error = exc
-    return result, error, (keeper.exc if keeper is not None else None)
+            for row_id, question, answer, contexts in PROBE_ROWS:
+                row = {"user_input": question, "response": answer, "retrieved_contexts": list(contexts)}
+                keeper = _ExceptionKeeper(metric_obj)
+                start_idx = len(usage.sink.rows)
+                t0 = time.perf_counter()
+                result: dict[str, Any] | None = None
+                error: BaseException | None = None
+                try:
+                    result, _infra = await ragas_inputs._run_one_metric(keeper, kw_fn(row))
+                except Exception as exc:  # recorded; K2 still runs even if K1 failed
+                    error = exc
+                outcomes.append({
+                    "id": row_id,
+                    "result": result,
+                    "error": error,
+                    "metric_exc": keeper.exc,
+                    "usage_rows": list(usage.sink.rows[start_idx:]),
+                    "latency_s": round(time.perf_counter() - t0, 4),
+                })
+    except Exception as exc:  # client/metrics setup failure recorded on any row not yet run
+        done = {o["id"] for o in outcomes}
+        for row_id, _q, _a, _c in PROBE_ROWS:
+            if row_id not in done:
+                outcomes.append({
+                    "id": row_id,
+                    "result": None,
+                    "error": exc,
+                    "metric_exc": None,
+                    "usage_rows": [],
+                    "latency_s": 0.0,
+                })
+    return outcomes
+
+
+def _row_passes_threshold(row_id: str, score: float) -> bool:
+    if row_id == "K1":
+        return score >= PROBE_PASS_K1_MIN
+    if row_id == "K2":
+        return score <= PROBE_PASS_K2_MAX
+    return False
 
 
 def judge_probe_exit_code(doc: dict[str, Any]) -> int:
     codes = doc["http_status_codes"]
     if not codes or any(c != 200 for c in codes):
         return 1
-    if not doc["score_finite"] or doc["error_class"] is not None:
+    deployment = doc["probe_judge"]
+    rows = doc.get("rows") or []
+    if [r.get("id") for r in rows] != ["K1", "K2"]:
         return 1
+    for r in rows:
+        score = r.get("score")
+        if not r.get("score_finite") or r.get("error_class") is not None:
+            return 1
+        if not (isinstance(score, float) and math.isfinite(score) and _row_passes_threshold(r["id"], score)):
+            return 1
+    returned_global = doc["returned_models"]
+    if not returned_global or any(not isinstance(m, str) or deployment not in m for m in returned_global):
+        return 1
+    for r in rows:
+        row_models = r.get("returned_models") or []
+        if not row_models or any(not isinstance(m, str) or deployment not in m for m in row_models):
+            return 1
+        row_comp = r.get("completion_tokens_per_call") or []
+        if not row_comp or any(type(tok) is not int or tok >= PROBE_MAX_COMPLETION_TOKENS for tok in row_comp):
+            return 1
     return 0
 
 
 def run_judge_probe(
     *,
     real: bool,
+    probe_judge: str | None = None,
     root: Path | str = DEFAULT_PROBE_ROOT,
     lock_path: Path | str | None = None,
     judging_client_factory: Callable[..., Any] | None = None,
@@ -814,45 +981,73 @@ def run_judge_probe(
 ) -> tuple[int, dict[str, Any], Path]:
     """Run the judge probe. judging_client_factory, now_fn and allow_stub_for_test are keyword-only test hooks."""
     _refuse_unless_real(real, allow_stub_for_test, "judge probe")
+    if probe_judge not in PROBE_JUDGES:
+        raise CanaryRefused(f"Refusing judge probe: --probe-judge must be one of {PROBE_JUDGES}, got {probe_judge!r}")
     from eval.s11 import ragas_inputs  # needs ragas and instructor; imported only in probe mode
 
     _, _, default_lock = default_s11_paths(ROOT)
     lock_abs = Path(lock_path) if lock_path is not None else default_lock
     factory = judging_client_factory if judging_client_factory is not None else ragas_inputs._make_judging_client
+    secrets = _secrets()
 
     with paid_lock(lock_path=lock_abs):
         folder = _new_folder(root, now_fn)
         usage = ragas_inputs._JudgingUsageLog(folder / "usage.jsonl")
         guard = ModelVersionGuard()   # no fixed expectation yet (learn mode)
         t0 = time.perf_counter()
-        result, error, metric_exc = asyncio.run(_probe_once(factory, usage, guard, ragas_inputs))
+        outcomes = asyncio.run(_probe_rows(factory, usage, guard, ragas_inputs, probe_judge))
         latency = round(time.perf_counter() - t0, 4)
+
+        row_docs: list[dict[str, Any]] = []
+        for out in outcomes:
+            row_id = out["id"]
+            result = out["result"]
+            raw_exc = out["error"] if out["error"] is not None else out["metric_exc"]
+            value = result.get("value") if result else None
+            score_finite = isinstance(value, float) and math.isfinite(value)
+            err_obj = _probe_error(raw_exc)
+            metric_error_type = result.get("error_type") if result else None
+            error_class = type(err_obj).__name__ if err_obj is not None else metric_error_type
+            row_usage = out["usage_rows"]
+            r_prompt = sum(int(r.get("prompt_tokens") or 0) for r in row_usage)
+            r_completion = sum(int(r.get("completion_tokens") or 0) for r in row_usage)
+            row_pass = bool(score_finite and error_class is None and _row_passes_threshold(row_id, float(value)))
+            row_docs.append({
+                "id": row_id,
+                "score": float(value) if score_finite else None,
+                "score_finite": bool(score_finite),
+                "pass": row_pass,
+                "error_class": error_class,
+                "error_message": scrub(str(err_obj), secrets) if err_obj is not None else None,
+                "metric_error_type": metric_error_type,
+                "failed_attempts": _extract_failed_attempts(raw_exc, secrets, row_usage),
+                "tokens": {"prompt": r_prompt, "completion": r_completion, "total": r_prompt + r_completion},
+                "http_status_codes": [r.get("status_code") for r in row_usage],
+                "returned_models": [r.get("returned_model") for r in row_usage],
+                "completion_tokens_per_call": [r.get("completion_tokens") for r in row_usage],
+                "reasoning_tokens_per_call": [r.get("reasoning_tokens") for r in row_usage],
+                "attempts": len(row_usage),
+                "latency_s": out["latency_s"],
+            })
 
         rows = usage.sink.rows
         prompt = sum(int(r.get("prompt_tokens") or 0) for r in rows)
         completion = sum(int(r.get("completion_tokens") or 0) for r in rows)
-        value = result.get("value") if result else None
-        score_finite = isinstance(value, float) and math.isfinite(value)
-        err_obj = _probe_error(error if error is not None else metric_exc)
-        metric_error_type = result.get("error_type") if result else None
-        error_class = type(err_obj).__name__ if err_obj is not None else metric_error_type
-        cost = compute_actual_cost_usd(load_prices(S11G_PRICES_PATH), PROBE_JUDGE,
+        cost = compute_actual_cost_usd(load_prices(S11G_PRICES_PATH), probe_judge,
                                        input_tokens=prompt, output_tokens=completion)
         doc = {
             "schema": PROBE_SCHEMA,
             "label": LABEL,
             "created_utc": now_utc_iso(),
-            "judge_parameters": probe_judge_parameters(ragas_inputs),
+            "probe_judge": probe_judge,
+            "instructor_mode": ragas_inputs.instructor_mode_for(probe_judge),
+            "judge_parameters": probe_judge_parameters(ragas_inputs, probe_judge),
+            "rows": row_docs,
             "http_status_codes": [r.get("status_code") for r in rows],
             "returned_models": sorted({r["returned_model"] for r in rows if r.get("returned_model")}),
-            "score_finite": bool(score_finite),
-            "is_nan": bool(result.get("is_nan")) if result else False,
             "tokens": {"prompt": prompt, "completion": completion, "total": prompt + completion},
             "attempts": len(rows),
             "latency_s": latency,
-            "error_class": error_class,
-            "error_message": scrub(str(err_obj), _secrets()) if err_obj is not None else None,
-            "metric_error_type": metric_error_type,   # as the judging path classifies it (ragas_inputs.py:587)
             "cost_usd": _usd(cost if cost is not None else 0),
             "cost_note": "computed from the recorded tokens and pageindex/pi_prices_s11g.yaml; not in the ledger",
         }
@@ -862,14 +1057,20 @@ def run_judge_probe(
 
 
 def probe_summary_lines(doc: dict[str, Any]) -> list[str]:
-    """One printed line; the score value itself is never printed."""
+    """One printed line; shows per-row pass/score_finite only, never score values, error text, or reply text."""
     http = ",".join(_fmt(c) for c in doc["http_status_codes"]) or "-"
     models = ",".join(doc["returned_models"]) or "-"
+    by_id = {r["id"]: r for r in doc["rows"]}
+    k1, k2 = by_id["K1"], by_id["K2"]
+    err_classes = sorted({r["error_class"] for r in doc["rows"] if r.get("error_class") is not None})
+    err_text = ",".join(err_classes) if err_classes else None
     return [
-        f"judge_probe deployment={PROBE_JUDGE} http={http} returned={models} "
-        f"score_finite={_fmt(doc['score_finite'])} prompt_tokens={doc['tokens']['prompt']} "
+        f"judge_probe deployment={doc['probe_judge']} mode={doc['instructor_mode']} "
+        f"K1 pass={_fmt(k1['pass'])} score_finite={_fmt(k1['score_finite'])} "
+        f"K2 pass={_fmt(k2['pass'])} score_finite={_fmt(k2['score_finite'])} "
+        f"http={http} returned={models} prompt_tokens={doc['tokens']['prompt']} "
         f"completion_tokens={doc['tokens']['completion']} tries={doc['attempts']} "
-        f"error={_fmt(doc['error_class'])} cost_usd={doc['cost_usd']} exit={doc['exit_code']}"
+        f"error={_fmt(err_text)} cost_usd={doc['cost_usd']} exit={doc['exit_code']}"
     ]
 
 
@@ -880,14 +1081,21 @@ def main(argv: list[str] | None = None) -> int:
                                  description="S11-G canary or judge probe on invented text (provisional GPT arm).")
     ap.add_argument("--real", action="store_true", help="Required flag confirming the paid run")
     ap.add_argument("--judge-probe", action="store_true", help="Run the judge probe instead of the main canary")
+    ap.add_argument("--probe-judge", default=None, choices=PROBE_JUDGES,
+                    help="Judge deployment for --judge-probe (required with --judge-probe)")
     ap.add_argument("--root", default=None,
                     help="Output root (default: data/runs/s11g/canary or data/runs/s11g/judge_probe)")
     ap.add_argument("--lock", default=str(default_lock), help="Paid lock file path")
     args = ap.parse_args(argv)
     try:
+        if args.probe_judge is not None and not args.judge_probe:
+            raise CanaryRefused("--probe-judge requires --judge-probe")
         if args.judge_probe:
+            if args.probe_judge is None:
+                raise CanaryRefused("--judge-probe requires --probe-judge")
             code, doc, folder = run_judge_probe(
-                real=args.real, root=args.root or DEFAULT_PROBE_ROOT, lock_path=args.lock)
+                real=args.real, probe_judge=args.probe_judge,
+                root=args.root or DEFAULT_PROBE_ROOT, lock_path=args.lock)
             lines, out_name = probe_summary_lines(doc), "judge_probe.json"
         else:
             code, doc, folder = run_s11g_canary(
